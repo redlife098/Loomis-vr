@@ -20,6 +20,17 @@ class FingerTap {
     var down = false
         private set
     private var cooldown = 0f
+    private var fireDist = FIRE
+    private var releaseDist = RELEASE
+    private var armDist = ARM
+    private var cooldownSec = COOLDOWN
+
+    fun configure(fire: Float = FIRE, release: Float = RELEASE, arm: Float = ARM, cooldown: Float = COOLDOWN) {
+        fireDist = fire.coerceIn(0.015f, 0.065f)
+        releaseDist = release.coerceIn(fireDist + 0.010f, 0.095f)
+        armDist = arm.coerceIn(releaseDist + 0.010f, 0.140f)
+        cooldownSec = cooldown.coerceIn(0.02f, 0.25f)
+    }
 
     /** Forgets everything (keyboard closed, hand gone, pinch in progress). */
     fun reset() {
@@ -39,15 +50,15 @@ class FingerTap {
             return false
         }
         if (down) {
-            if (gap > RELEASE) down = false
-        } else if (gap > ARM) {
+            if (gap > releaseDist) down = false
+        } else if (gap > armDist) {
             armed = true
         }
         if (!armed || down || cooldown > 0f) return false
-        if (gap <= FIRE) {
+        if (gap <= fireDist) {
             armed = false
             down = true
-            cooldown = COOLDOWN
+            cooldown = cooldownSec
             return true
         }
         return false

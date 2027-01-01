@@ -15,6 +15,10 @@ abstract class Window3D {
     /** False until the window has shown real content (an app that never draws is closed again). */
     var hadContent = true
     var size = 1f
+    /** Window opacity (0.35..1.0); lets room/environment show behind active windows. */
+    var opacity = 1f
+    /** Cylindrical curvature factor (0 = flat, 1 = curved wrap ~60 deg). */
+    var curve = 0f
     /** True once the window has been placed in the room: recentering, room scanning and closing other windows never move it. */
     var pinned = false
     /** Distance when placed (meters). */

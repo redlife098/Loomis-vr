@@ -49,6 +49,12 @@ class Keyboard(
     private val click: (Int) -> Unit,
     /** Short honest message for the mic and emoji keys. */
     private val notice: (String) -> Unit = {},
+    /** Reads current clipboard text when the user taps Paste inside Snippets. */
+    private val readClipboard: () -> String? = { null },
+    /** Optional mouse-move/click/scroll callbacks for the Pro trackpad drawer. */
+    private val onTrackpadMove: (dx: Float, dy: Float) -> Unit = { _, _ -> },
+    private val onTrackpadClick: (right: Boolean) -> Unit = {},
+    private val onTrackpadScroll: (dx: Float, dy: Float) -> Unit = { _, _ -> },
 ) {
     /** The panel: anchored in front of the eyes, close enough to touch, moved with the grab bar. */
     val panel = Panel(pitch = PITCH, dist = DIST)
@@ -56,13 +62,60 @@ class Keyboard(
     var visible = false
         private set
     /** True while the keyboard is shown: the pointer follows the index fingertip so keys can be touched directly. */
-    val wantsTouch get() = visible
+    val wantsTouch get() = visible && !trackpadActive
+    /** Active theme, layout mode, scale, and quick snippets (wired from Prefs). */
+    var theme: KeyboardTheme = KeyboardTheme.VISION_SLATE
+        set(value) {
+            if (field == value) return
+            field = value
+            if (visible) buildAll()
+        }
+    var layoutMode: KeyboardLayoutMode = KeyboardLayoutMode.STANDARD
+        set(value) {
+            if (field == value) return
+            field = value
+            applyScale()
+            if (visible) buildAll()
+        }
+    var userScale: Float = SCALE
+        set(value) {
+            val c = value.coerceIn(0.70f, 1.25f)
+            if (field == c) return
+            field = c
+            applyScale()
+        }
+    var snippets: List<String> = KeyboardSnippets.DEFAULTS
+        set(value) {
+            field = value
+            if (visible && layer == Layer.SNIPPETS) buildAll()
+        }
+    private val palette get() = KeyboardThemes.palette(theme)
+    private fun applyScale() {
+        val factor = if (layoutMode == KeyboardLayoutMode.COMPACT) 0.86f else 1f
+        val s = (userScale * factor).coerceIn(0.62f, 1.28f)
+        panel.targetScale = s
+        if (!visible) panel.scale = s
+    }
+
+    /** Sticky modifiers for Pro layout (Ctrl, Alt). */
+    private val ctrlMod = StickyModifier()
+    private val altMod = StickyModifier()
+    /** Trackpad surface element & drag tracking. */
+    var trackpadElement: Element? = null
+        private set
+    val trackpadActive get() = layer == Layer.TRACKPAD
+    private var tpLastX = 0f
+    private var tpLastY = 0f
+    private var tpStartX = 0f
+    private var tpStartY = 0f
+    private var tpMoved = false
+    private var tpActive = false
     /** Uptime of the last fingertip contact on the keyboard (ms); 0 if none yet. */
     private var lastTouchAt = 0L
     /** The fingertip is resting on the delete key right now (it repeats while it stays there). */
     private var fingerHeldDelete = false
 
-    private enum class Layer { LETTERS, NUMBERS }
+    private enum class Layer { LETTERS, NUMBERS, SNIPPETS, TRACKPAD }
 
     private var layer = Layer.LETTERS
     /** Shift: 0 off, 1 next letter only, 2 caps lock. */
@@ -111,6 +164,9 @@ class Keyboard(
             buffer.setLength(0)
             layer = Layer.LETTERS
             shift = 0
+            ctrlMod.reset()
+            altMod.reset()
+            tpActive = false
             stripKey = ""
             frozenFor = ""
             suggestions = emptyList()
@@ -119,6 +175,7 @@ class Keyboard(
             panel.yaw = headYaw; panel.targetYaw = headYaw
             panel.pitch = PITCH; panel.targetPitch = PITCH
             panel.dist = DIST
+            applyScale()
             buildAll()
         }
         panel.visible = true
@@ -307,15 +364,78 @@ class Keyboard(
         refreshStrip()
     }
 
+    /** Active modifier meta bits (Ctrl / Alt) combined with an event's own meta flags. */
+    private fun modMeta(base: Int = 0): Int {
+        var m = base
+        if (ctrlMod.active) m = m or KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        if (altMod.active) m = m or KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
+        return m
+    }
+
+    private fun consumeMods() {
+        val hadOneShot = ctrlMod.state == 1 || altMod.state == 1
+        ctrlMod.consume()
+        altMod.consume()
+        if (hadOneShot && visible) buildAll()
+    }
+
+    /** Sends a special keycode (Esc, Tab, Arrows, Home, End, PgUp, PgDn) with active modifiers. */
+    fun sendSpecial(keyCode: Int) {
+        keyToApp(keyCode, modMeta(0))
+        click(3)
+        consumeMods()
+    }
+
+    /** Types a multi-character snippet or clipboard string into the focused target. */
+    fun typeString(value: String) {
+        val clean = value.take(200)
+        for (c in clean) {
+            if (c == '\n') keyToApp(KeyEvent.KEYCODE_ENTER, 0) else emit(c)
+        }
+        append(clean)
+        click(1)
+    }
+
+    /** Trackpad pointer handlers invoked from Scene while dragging on [trackpadElement]. */
+    fun trackpadDown(lx: Float, ly: Float) {
+        tpActive = true
+        tpMoved = false
+        tpStartX = lx; tpStartY = ly
+        tpLastX = lx; tpLastY = ly
+    }
+
+    fun trackpadMove(lx: Float, ly: Float) {
+        if (!tpActive) return
+        val dx = lx - tpLastX
+        val dy = ly - tpLastY
+        tpLastX = lx; tpLastY = ly
+        if (!tpMoved && hypot(lx - tpStartX, ly - tpStartY) > 0.014f) tpMoved = true
+        if (tpMoved) {
+            // Convert panel-local meters into normalized cursor/scroll deltas.
+            if (abs(dx) > 0.0005f || abs(dy) > 0.0005f) onTrackpadMove(dx * 2.2f, -dy * 2.8f)
+        }
+    }
+
+    fun trackpadUp() {
+        if (!tpActive) return
+        tpActive = false
+        if (!tpMoved) {
+            click(0)
+            onTrackpadClick(false)
+        }
+    }
+
     /** Sends one character to the focused app window through the virtual key map (letters, digits, symbols). */
     private fun emit(c: Char): Boolean {
         val ev = charEvents(c) ?: return false
+        val extra = modMeta(0)
         var ok = false
         var i = 0
         while (i + 1 < ev.size) {
-            ok = keyToApp(ev[i], ev[i + 1]) || ok
+            ok = keyToApp(ev[i], ev[i + 1] or extra) || ok
             i += 2
         }
+        if (extra != 0) consumeMods()
         return ok
     }
 
@@ -495,27 +615,30 @@ class Keyboard(
         list.clear()
         keys.clear()
         deleteKey = null
+        trackpadElement = null
         caret = null
         closeDot = null
         closeGlyph = null
+        val pal = palette
+        val platterH = if (layoutMode == KeyboardLayoutMode.PRO) H + PRO_ROW_EXTRA else H
+        val platterY = if (layoutMode == KeyboardLayoutMode.PRO) PRO_ROW_EXTRA * 0.5f else 0f
         // Soft drop shadow behind the platter, so it floats above the windows.
-        list.add(Element(0f, -0.006f, W, H, Shaders.SHADOW).apply {
+        list.add(Element(0f, platterY - 0.006f, W, platterH, Shaders.SHADOW).apply {
             radius = CORNER
             z = -0.02f
             color = floatArrayOf(0f, 0f, 0f, 0.50f)
         })
-        // Platter: slate glass over the blurred room, environment or camera behind it (one mip lookup in the
-        // backdrop the glass panels already use), with a 1-pixel rim.
-        list.add(Element(0f, 0f, W, H, Shaders.KEYGLASS).apply {
+        // Platter: themed frosted glass over the blurred room, environment or camera behind it.
+        list.add(Element(0f, platterY, W, platterH, Shaders.KEYGLASS).apply {
             radius = CORNER
-            color = GLASS_COLOR.copyOf()
+            color = pal.glass.copyOf()
             blocks = true
             z = -0.004f
         })
         // Dark slate-blue top bar fused to the top edge of the platter (top corners rounded like the platter).
-        list.add(Element(0f, BAR_Y, W, BAR_H, Shaders.KEYBAR).apply {
+        list.add(Element(0f, BAR_Y + (if (layoutMode == KeyboardLayoutMode.PRO) PRO_ROW_EXTRA else 0f), W, BAR_H, Shaders.KEYBAR).apply {
             radius = CORNER
-            color = BAR_COLOR.copyOf()
+            color = pal.bar.copyOf()
             blocks = true
             z = -0.002f
         })
@@ -525,13 +648,13 @@ class Keyboard(
         // it is hovered (looked at or pointed at) and closes the keyboard when clicked.
         list.add(Element(GRAB_X, GRAB_Y, GRAB_W, GRAB_H, Shaders.SOLID).apply {
             radius = GRAB_H / 2f
-            color = HANDLE_COLOR.copyOf()
+            color = pal.handle.copyOf()
             grab = true
             hitPad = GRAB_HIT
         })
         val dot = Element(GRAB_DOT_X, GRAB_Y, GRAB_DOT, GRAB_DOT, Shaders.KEYCAP).apply {
             radius = GRAB_DOT / 2f
-            color = HANDLE_COLOR.copyOf()
+            color = pal.handle.copyOf()
             z = 0.001f
             grow = CLOSE_GROW
             hitPad = CLOSE_HIT
@@ -560,30 +683,103 @@ class Keyboard(
     }
 
     private fun buildKeys() {
-        if (layer == Layer.LETTERS) {
-            val upper = shift != 0
-            // Row 1: 10 letters centred on the platter (k = -4.5 .. +4.5); row 2: 9 letters (k = -4 .. +4);
-            // row 3: 7 letters over the middle columns (k = -3 .. +3) with dark shift and delete keys outside them.
-            addRow(ROW1, "qwertyuiop", -4.5f, upper)
-            addRow(ROW2, "asdfghjkl", -4f, upper)
-            addShift(-SIDE_X, ROW3, shift != 0)
-            addRow(ROW3, "zxcvbnm", -3f, upper)
-            addDelete(SIDE_X, ROW3)
-            // Bottom row left: two dark keys, "123" (layer switch) and the round-ended emoji key.
-            addKey(-SIDE_X, ROW4, label = "123", w = SIDE_W, h = SPECIAL_H, em = LAYER_EM, color = SPECIAL_COLOR, radius = SIDE_R) { setLayer(Layer.NUMBERS) }
-            addEmojiKey(EMOJI_X, ROW4)
-        } else {
-            addRow(ROW1, "1234567890", -4.5f, false)
-            addRow(ROW2, "-/:;()\$&@", -4f, false)
-            val sym = ".,?!'\""
-            for ((i, ch) in sym.withIndex()) addChar((i - (sym.length - 1) / 2f) * PITCH_X, ROW3, ch, false)
-            addDelete(SIDE_X, ROW3)
-            addKey(-SIDE_X, ROW4, label = "ABC", w = SIDE_W, h = SPECIAL_H, em = LAYER_EM, color = SPECIAL_COLOR, radius = SIDE_R) { setLayer(Layer.LETTERS) }
-            addEmojiKey(EMOJI_X, ROW4)
+        val pal = palette
+        if (layoutMode == KeyboardLayoutMode.PRO) buildProRow()
+        when (layer) {
+            Layer.LETTERS -> {
+                val upper = shift != 0
+                addRow(ROW1, "qwertyuiop", -4.5f, upper)
+                addRow(ROW2, "asdfghjkl", -4f, upper)
+                addShift(-SIDE_X, ROW3, shift != 0)
+                addRow(ROW3, "zxcvbnm", -3f, upper)
+                addDelete(SIDE_X, ROW3)
+                addKey(-SIDE_X, ROW4, label = "123", w = SIDE_W, h = SPECIAL_H, em = LAYER_EM, color = pal.special, radius = SIDE_R) { setLayer(Layer.NUMBERS) }
+                addEmojiKey(EMOJI_X, ROW4)
+                addKey(SPACE_X, ROW4, label = "space", w = SPACE_W, h = SPECIAL_H, em = SPACE_EM, color = pal.space, radius = SPECIAL_H / 2f, dy = 0.0014f) { typeChar(' ', 1) }
+                addKey(RET_X, ROW4, label = "return", w = RET_W, h = SPECIAL_H, em = WORD_EM, color = pal.special, radius = SIDE_R, dy = 0.0018f) { enter() }
+            }
+            Layer.NUMBERS -> {
+                addRow(ROW1, "1234567890", -4.5f, false)
+                addRow(ROW2, "-/:;()\$&@", -4f, false)
+                val sym = ".,?!'\""
+                for ((i, ch) in sym.withIndex()) addChar((i - (sym.length - 1) / 2f) * PITCH_X, ROW3, ch, false)
+                addDelete(SIDE_X, ROW3)
+                addKey(-SIDE_X, ROW4, label = "ABC", w = SIDE_W, h = SPECIAL_H, em = LAYER_EM, color = pal.special, radius = SIDE_R) { setLayer(Layer.LETTERS) }
+                addEmojiKey(EMOJI_X, ROW4)
+                addKey(SPACE_X, ROW4, label = "space", w = SPACE_W, h = SPECIAL_H, em = SPACE_EM, color = pal.space, radius = SPECIAL_H / 2f, dy = 0.0014f) { typeChar(' ', 1) }
+                addKey(RET_X, ROW4, label = "return", w = RET_W, h = SPECIAL_H, em = WORD_EM, color = pal.special, radius = SIDE_R, dy = 0.0018f) { enter() }
+            }
+            Layer.SNIPPETS -> {
+                val items = snippets.take(6)
+                for ((i, s) in items.withIndex()) {
+                    val col = i % 2
+                    val row = i / 2
+                    val x = if (col == 0) -0.19f else 0.19f
+                    val y = ROW1 - row * 0.075f
+                    val label = if (s.length > 20) s.take(19) + "…" else s
+                    addKey(x, y, label = label, w = 0.355f, h = 0.058f, em = 0.0155f, color = pal.key, radius = 0.029f) {
+                        typeString(s)
+                    }
+                }
+                addKey(-0.275f, ROW4, label = "ABC", w = 0.16f, h = SPECIAL_H, em = LAYER_EM, color = pal.special, radius = SIDE_R) { setLayer(Layer.LETTERS) }
+                addKey(0f, ROW4, label = "Paste clipboard", w = 0.32f, h = SPECIAL_H, em = 0.016f, color = pal.accent, radius = SPECIAL_H / 2f) {
+                    val clip = readClipboard()?.takeIf { it.isNotEmpty() }
+                    if (clip == null) notice("Clipboard is empty")
+                    else typeString(clip)
+                }
+                addKey(0.275f, ROW4, label = "Trackpad", w = 0.16f, h = SPECIAL_H, em = 0.0155f, color = pal.special, radius = SIDE_R) { setLayer(Layer.TRACKPAD) }
+            }
+            Layer.TRACKPAD -> {
+                val pad = Element(0f, ROW2 + 0.012f, 0.72f, 0.21f, Shaders.KEYCAP).apply {
+                    radius = 0.028f
+                    color = pal.special.copyOf()
+                    z = 0.002f
+                    blocks = true
+                    onClick = {}
+                }
+                panel.add(pad)
+                trackpadElement = pad
+                val hint = text.text("Drag to move cursor · Tap to click", 500, 32f, true)
+                val hh = 0.015f * hint.height / TextPainter.PX
+                val hw = hh * hint.width / hint.height
+                panel.add(Element(0f, ROW2 + 0.012f, hw, hh, Shaders.IMAGE).apply {
+                    tex = hint.id; z = 0.005f; alpha = 0.65f; blocks = false
+                })
+                addKey(-0.295f, ROW4, label = "ABC", w = 0.13f, h = SPECIAL_H, em = LAYER_EM, color = pal.special, radius = SIDE_R) { setLayer(Layer.LETTERS) }
+                addKey(-0.145f, ROW4, label = "L Click", w = 0.14f, h = SPECIAL_H, em = 0.0155f, color = pal.key, radius = SIDE_R) { click(0); onTrackpadClick(false) }
+                addKey(0.015f, ROW4, label = "R Click", w = 0.14f, h = SPECIAL_H, em = 0.0155f, color = pal.key, radius = SIDE_R) { click(0); onTrackpadClick(true) }
+                addKey(0.165f, ROW4, label = "Scr ▲", w = 0.13f, h = SPECIAL_H, em = 0.0155f, color = pal.special, radius = SIDE_R) { click(3); onTrackpadScroll(0f, 1.5f) }
+                addKey(0.305f, ROW4, label = "Scr ▼", w = 0.13f, h = SPECIAL_H, em = 0.0155f, color = pal.special, radius = SIDE_R) { click(3); onTrackpadScroll(0f, -1.5f) }
+            }
         }
-        // Wide light space bar in the middle and a dark return key on the right (both as tall as the dark keys).
-        addKey(SPACE_X, ROW4, label = "space", w = SPACE_W, h = SPECIAL_H, em = SPACE_EM, color = SPACE_COLOR, radius = SPECIAL_H / 2f, dy = 0.0014f) { typeChar(' ', 1) }
-        addKey(RET_X, ROW4, label = "return", w = RET_W, h = SPECIAL_H, em = WORD_EM, color = SPECIAL_COLOR, radius = SIDE_R, dy = 0.0018f) { enter() }
+    }
+
+    /** Pro function/modifier/navigation row (shown above QWERTY when [layoutMode] is [KeyboardLayoutMode.PRO]). */
+    private fun buildProRow() {
+        val pal = palette
+        val y = ROW1 + PRO_ROW_DY
+        val defs = listOf(
+            Triple("Esc", 0.066f) { sendSpecial(KeyEvent.KEYCODE_ESCAPE) },
+            Triple("Tab", 0.066f) { sendSpecial(KeyEvent.KEYCODE_TAB) },
+            Triple("Ctrl", 0.072f) { ctrlMod.tap(SystemClock.uptimeMillis()); click(3); buildAll() },
+            Triple("Alt", 0.066f) { altMod.tap(SystemClock.uptimeMillis()); click(3); buildAll() },
+            Triple("←", 0.056f) { sendSpecial(KeyEvent.KEYCODE_DPAD_LEFT) },
+            Triple("↓", 0.056f) { sendSpecial(KeyEvent.KEYCODE_DPAD_DOWN) },
+            Triple("↑", 0.056f) { sendSpecial(KeyEvent.KEYCODE_DPAD_UP) },
+            Triple("→", 0.056f) { sendSpecial(KeyEvent.KEYCODE_DPAD_RIGHT) },
+            Triple("Snip", 0.074f) { setLayer(if (layer == Layer.SNIPPETS) Layer.LETTERS else Layer.SNIPPETS) },
+            Triple("Pad", 0.070f) { setLayer(if (layer == Layer.TRACKPAD) Layer.LETTERS else Layer.TRACKPAD) },
+        )
+        val gap = 0.011f
+        val total = defs.sumOf { it.second.toDouble() }.toFloat() + gap * (defs.size - 1)
+        var x = -total * 0.5f
+        for ((lbl, w, act) in defs) {
+            val active = (lbl == "Ctrl" && ctrlMod.active) || (lbl == "Alt" && altMod.active) ||
+                (lbl == "Snip" && layer == Layer.SNIPPETS) || (lbl == "Pad" && layer == Layer.TRACKPAD)
+            val cx = x + w * 0.5f
+            addKey(cx, y, label = lbl, w = w, h = 0.044f, em = 0.0145f, color = if (active) pal.accent else pal.special, radius = 0.022f, action = act)
+            x += w + gap
+        }
     }
 
     private fun addRow(y: Float, chars: String, first: Float, upper: Boolean) {
@@ -592,7 +788,7 @@ class Keyboard(
 
     private fun addChar(x: Float, y: Float, ch: Char, upper: Boolean) {
         val shown = if (upper) ch.uppercaseChar() else ch
-        addKey(x, y, label = shown.toString(), em = KEY_EM, color = KEY_COLOR, dy = letterDy(shown)) {
+        addKey(x, y, label = shown.toString(), em = KEY_EM, color = palette.key, dy = letterDy(shown)) {
             typeChar(if (shift != 0) ch.uppercaseChar() else ch, 0)
             // One-shot shift: back to lowercase after one letter.
             if (shift == 1) {
@@ -615,20 +811,20 @@ class Keyboard(
     }
 
     private fun addShift(x: Float, y: Float, active: Boolean) {
-        addKey(x, y, glyph = Glyph.SHIFT, w = SIDE_W, h = SPECIAL_H, color = if (active) SHIFT_ON_COLOR else SPECIAL_COLOR, glyphSize = SHIFT_GLYPH, radius = SIDE_R) { shiftTap() }
+        val pal = palette
+        addKey(x, y, glyph = Glyph.SHIFT, w = SIDE_W, h = SPECIAL_H, color = if (active) pal.accent else pal.special, glyphSize = SHIFT_GLYPH, radius = SIDE_R) { shiftTap() }
         if (active) keys.last().label?.color = floatArrayOf(0.72f, 0.88f, 1f, 1f)
     }
 
     private fun addDelete(x: Float, y: Float) {
         // Fires on press (see onDown) and repeats while held; the click itself does nothing.
-        deleteKey = addKey(x, y, glyph = Glyph.DELETE, w = SIDE_W, h = SPECIAL_H, color = SPECIAL_COLOR, glyphSize = DELETE_GLYPH, radius = SIDE_R) {}
+        deleteKey = addKey(x, y, glyph = Glyph.DELETE, w = SIDE_W, h = SPECIAL_H, color = palette.special, glyphSize = DELETE_GLYPH, radius = SIDE_R) {}
     }
 
-    /** Emoji are not typed by this keyboard: the key says so instead of pretending. */
+    /** Opens the quick Snippets & clipboard drawer (replaces the old dead emoji notice). */
     private fun addEmojiKey(x: Float, y: Float) {
-        addKey(x, y, glyph = Glyph.EMOJI, w = EMOJI_W, h = SPECIAL_H, color = SPECIAL_COLOR, glyphSize = EMOJI_GLYPH, radius = SPECIAL_H / 2f) {
-            click(3)
-            notice("Emoji are not supported; this keyboard types text only")
+        addKey(x, y, glyph = Glyph.SNIPPET, w = EMOJI_W, h = SPECIAL_H, color = palette.special, glyphSize = 0.028f, radius = SPECIAL_H / 2f) {
+            setLayer(if (layer == Layer.SNIPPETS) Layer.LETTERS else Layer.SNIPPETS)
         }
     }
 
@@ -688,6 +884,8 @@ class Keyboard(
         val list = panel.elements
         while (list.size > baseCount) list.removeAt(list.size - 1)
         caret = null
+        val pal = palette
+        val yShift = if (layoutMode == KeyboardLayoutMode.PRO) PRO_ROW_EXTRA else 0f
         val empty = buffer.isEmpty()
         val t = text.text(previewText(), if (empty) 560 else 620, maxEmFor(PREVIEW_CHARS + 2), true)
         val h = PREVIEW_EM * t.height / TextPainter.PX
@@ -696,14 +894,14 @@ class Keyboard(
         val total = if (empty) w else w + 0.006f + caretW
         val x0 = -total / 2f
         // Preview, centred in the top bar: soft grey placeholder, bright once something is typed.
-        list.add(Element(x0 + w / 2f, STRIP_PREVIEW, w, h, Shaders.IMAGE).apply {
+        list.add(Element(x0 + w / 2f, STRIP_PREVIEW + yShift, w, h, Shaders.IMAGE).apply {
             tex = t.id
             z = 0.004f
             color = if (empty) floatArrayOf(0.86f, 0.90f, 0.95f, 0.74f) else floatArrayOf(1f, 1f, 1f, 1f)
             blocks = false
         })
         if (!empty) {
-            caret = Element(x0 + w + 0.006f + caretW / 2f, STRIP_PREVIEW, caretW, h * 0.56f, Shaders.SOLID).apply {
+            caret = Element(x0 + w + 0.006f + caretW / 2f, STRIP_PREVIEW + yShift, caretW, h * 0.56f, Shaders.SOLID).apply {
                 radius = caretW / 2f
                 color = floatArrayOf(0.72f, 0.86f, 1f, 0.95f)
                 z = 0.006f
@@ -712,9 +910,9 @@ class Keyboard(
             caret?.let { list.add(it) }
         }
         // Round mic button at the left end of the bar (voice needs a permission the app does not ask for).
-        list.add(Element(MIC_X, BAR_Y, MIC_D, MIC_D, Shaders.KEYCAP).apply {
+        list.add(Element(MIC_X, BAR_Y + yShift, MIC_D, MIC_D, Shaders.KEYCAP).apply {
             radius = MIC_D / 2f
-            color = MIC_COLOR.copyOf()
+            color = pal.mic.copyOf()
             z = 0.003f
             lift = 0.02f
             grow = 0.05f
@@ -725,8 +923,25 @@ class Keyboard(
                 notice("Voice typing is off: Loomis does not use the microphone")
             }
         })
-        list.add(Element(MIC_X, BAR_Y, MIC_GLYPH, MIC_GLYPH, Shaders.IMAGE).apply {
+        list.add(Element(MIC_X, BAR_Y + yShift, MIC_GLYPH, MIC_GLYPH, Shaders.IMAGE).apply {
             tex = text.glyph(Glyph.MIC).id
+            z = 0.007f
+            alpha = 0.97f
+            blocks = false
+        })
+        // Right end of the bar: compact trackpad toggle button so cursor control is one tap away.
+        list.add(Element(-MIC_X, BAR_Y + yShift, MIC_D, MIC_D, Shaders.KEYCAP).apply {
+            radius = MIC_D / 2f
+            color = (if (layer == Layer.TRACKPAD) pal.accent else pal.mic).copyOf()
+            z = 0.003f
+            lift = 0.02f
+            grow = 0.05f
+            blocks = false
+            hitPad = 0.006f
+            onClick = { setLayer(if (layer == Layer.TRACKPAD) Layer.LETTERS else Layer.TRACKPAD) }
+        })
+        list.add(Element(-MIC_X, BAR_Y + yShift, MIC_GLYPH, MIC_GLYPH, Shaders.IMAGE).apply {
+            tex = text.glyph(Glyph.TRACKPAD).id
             z = 0.007f
             alpha = 0.97f
             blocks = false
@@ -735,9 +950,9 @@ class Keyboard(
         for (i in 0 until 3) {
             val s = suggestions.getOrNull(i) ?: continue
             val x = PILL_X0 + i * PILL_DX
-            list.add(Element(x, STRIP_PILLS, PILL_W, PILL_H, Shaders.KEYCAP).apply {
+            list.add(Element(x, STRIP_PILLS + yShift, PILL_W, PILL_H, Shaders.KEYCAP).apply {
                 radius = PILL_R
-                color = PILL_COLOR.copyOf()
+                color = pal.pill.copyOf()
                 z = 0.002f
                 lift = 0.03f
                 grow = 0.04f
@@ -748,9 +963,7 @@ class Keyboard(
             val st = text.text(s.text, 560, maxEmFor(13), true)
             val sh = PILL_EM * st.height / TextPainter.PX
             val sw = sh * st.width / st.height
-            // The pill words sit a touch high in their bitmap (the descender of p and the ascender of l even
-            // out): nudge them up so the ink is centred on the pill.
-            list.add(Element(x, STRIP_PILLS + PILL_TEXT_DY, sw, sh, Shaders.IMAGE).apply {
+            list.add(Element(x, STRIP_PILLS + yShift + PILL_TEXT_DY, sw, sh, Shaders.IMAGE).apply {
                 tex = st.id
                 z = 0.006f
                 alpha = 0.97f
@@ -767,6 +980,8 @@ class Keyboard(
         // The panel itself is drawn SCALE times smaller (see init).
         const val W = 0.80f
         const val H = 0.4729f
+        const val PRO_ROW_DY = 0.062f
+        const val PRO_ROW_EXTRA = 0.064f
         const val SCALE = 0.90f
         /** Distance of the keyboard from the eyes (m): close enough to type on with the index fingertip. */
         const val DIST = 0.70f

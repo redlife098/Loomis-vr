@@ -54,6 +54,8 @@ namespace LoomisStream
         public string Bufsize = "4M";
         public int Intra = 1;
         public string Encoder = "auto"; // auto = NVIDIA, then Quick Sync, then AMD, then CPU
+        public int MonitorIndex = 0;    // 0 = primary monitor
+        public bool AllowControl = true; // honor VSC2 mouse/keyboard/scroll/command packets from VR
         public string FfmpegPath = "ffmpeg.exe";
         public string AdbPath = "adb.exe";
         public string BinDir = "";
@@ -94,6 +96,8 @@ namespace LoomisStream
         private string _capture = CaptureGpu;
         private string _deviceName = "";
         private string _clientAddress = "";
+        private volatile int _monitorIndex = 0;
+        private volatile bool _restartRequested;
         private volatile EngineState _state = new EngineState();
         private readonly List<string> _lanOthers = new List<string>();
 
@@ -443,8 +447,9 @@ namespace LoomisStream
 
         public static void GetOutputSize(StreamSettings s, out int outW, out int outH)
         {
-            int sw, sh;
-            Native.GetPrimaryScreenSize(out sw, out sh);
+            MonitorRect m = RemoteInput.GetMonitor(s.MonitorIndex);
+            int sw = m.Width;
+            int sh = m.Height;
             double scale = Math.Min(Math.Min((double)s.MaxWidth / sw, (double)s.MaxHeight / sh), 1.0);
             outW = 2 * (int)Math.Floor(sw * scale / 2.0);
             outH = 2 * (int)Math.Floor(sh * scale / 2.0);
@@ -512,20 +517,24 @@ namespace LoomisStream
             var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostdin" };
             if (capture == CaptureGdi)
             {
-                // Compatible mode: GDI screen grabbing. It runs on the processor and is much slower, so it is only
-                // used on PCs where GPU capture cannot start (old Windows, remote desktop session, old graphics driver).
+                // Compatible mode: GDI screen grabbing scoped to the selected monitor rect.
+                MonitorRect mon = RemoteInput.GetMonitor(s.MonitorIndex);
                 a.AddRange(new[]
                 {
                     "-fflags", "nobuffer", "-flags", "low_delay",
-                    "-f", "gdigrab", "-framerate", fpsText, "-draw_mouse", "1", "-i", "desktop"
+                    "-f", "gdigrab", "-framerate", fpsText, "-draw_mouse", "1",
+                    "-offset_x", mon.Left.ToString(CultureInfo.InvariantCulture),
+                    "-offset_y", mon.Top.ToString(CultureInfo.InvariantCulture),
+                    "-video_size", mon.Width.ToString(CultureInfo.InvariantCulture) + "x" + mon.Height.ToString(CultureInfo.InvariantCulture),
+                    "-i", "desktop"
                 });
                 a.AddRange(new[] { "-vf", hardware ? scaleChain + ",format=nv12" : scaleChain });
             }
             else
             {
-                // GPU mode: the graphics card grabs the primary screen, converts it and hands frames to ffmpeg.
-                // Frames are duplicated when the screen does not change, which holds the requested frame rate.
-                a.AddRange(new[] { "-f", "lavfi", "-i", "ddagrab=output_idx=0:framerate=" + fpsText + ":draw_mouse=1" });
+                // GPU mode: Desktop Duplication for the selected monitor index.
+                int idx = Math.Max(0, s.MonitorIndex);
+                a.AddRange(new[] { "-f", "lavfi", "-i", "ddagrab=output_idx=" + idx.ToString(CultureInfo.InvariantCulture) + ":framerate=" + fpsText + ":draw_mouse=1" });
                 a.AddRange(new[] { "-vf", hardware ? "hwdownload,format=bgra," + scaleChain + ",format=nv12" : "hwdownload,format=bgra," + scaleChain });
             }
             a.AddRange(EncoderOptions(enc, fps, s));
@@ -884,128 +893,276 @@ namespace LoomisStream
                 return;
             }
 
-            int outW, outH;
-            GetOutputSize(_settings, out outW, out outH);
-
-            // Ways to capture and encode, most preferred first. GPU capture is tried first; if it cannot start
-            // on this PC (old Windows, remote desktop session, unsuitable graphics driver) the engine switches
-            // to the compatible capture method for the rest of the session. If a hardware encoder passed its
-            // test but the driver still stops ffmpeg before the first frame, the CPU encoder is tried after it.
-            var plans = new List<string[]>();
-            plans.Add(new[] { _capture, _activeEncoder });
-            if (_capture == CaptureGpu) plans.Add(new[] { CaptureGdi, _activeEncoder });
-            if (_activeEncoder != "x264") plans.Add(new[] { CaptureGdi, "x264" });
-
-            ResetStats();
-
-            for (int attempt = 0; attempt < plans.Count; attempt++)
+            // Detect protocol hello ("VSC1" = view-only legacy, "VSC2" = bidirectional input/commands).
+            bool interactive = false;
+            try
             {
-                if (token.IsCancellationRequested) return;
-                string capture = plans[attempt][0];
-                string enc = plans[attempt][1];
-                string encLabel = enc == _activeEncoder ? _encoderLabel : EncoderProbe.LabelForKey(enc);
-                // Emitted for every attempt so the window always names the encoder and capture really in use
-                // (after a fallback the second attempt reports the CPU encoder).
-                Emit(EnginePhase.Streaming, StateTone.Live, usbMode ? "Live over USB cable" : "Live over Wi-Fi",
-                    usbMode ? ("Streaming to " + (string.IsNullOrEmpty(_deviceName) ? "your phone" : _deviceName) + " through the cable.") : ("Streaming to " + _clientAddress + "."));
-                string args = JoinArgs(GetFfmpegArgs(_settings, enc, _settings.Fps, outW, outH, capture));
-                Log("Starting capture: " + outW + "x" + outH + " @ " + _settings.Fps + " fps, " + _settings.AverageBitrate + " average / " + _settings.MaxBitrate + " peak (" + encLabel + ", " + CaptureName(capture) + ").");
+                client.ReceiveTimeout = 600;
+                var hello = new byte[4];
+                int got = 0;
+                while (got < 4)
+                {
+                    int r = net.Read(hello, got, 4 - got);
+                    if (r <= 0) break;
+                    got += r;
+                }
+                if (got == 4 && hello[0] == (byte)'V' && hello[1] == (byte)'S' && hello[2] == (byte)'C' && hello[3] == (byte)'2')
+                {
+                    interactive = true;
+                }
+            }
+            catch { }
+            try { client.ReceiveTimeout = 0; } catch { }
 
-                Process proc = null;
-                bool phoneGone = false;
-                long sent = 0;
-                bool firstFrame = false;
-                string[] firstError = new string[1];
-                try
-                {
-                    var psi = NewProcessStart(_settings.FfmpegPath, args, _settings.BinDir);
-                    psi.RedirectStandardOutput = true;
-                    psi.RedirectStandardError = true;
-                    proc = new Process { StartInfo = psi };
-                    proc.ErrorDataReceived += (s, e) =>
-                    {
-                        if (string.IsNullOrEmpty(e.Data)) return;
-                        string line = e.Data.Trim();
-                        if (line.Length == 0) return;
-                        if (firstError[0] == null) firstError[0] = line;
-                        Log("ffmpeg: " + line);
-                    };
-                    proc.Start();
-                    _ffmpeg = proc;
-                    proc.BeginErrorReadLine();
-
-                    var src = proc.StandardOutput.BaseStream;
-                    var buf = new byte[65536];
-                    var check = Stopwatch.StartNew();
-                    while (!token.IsCancellationRequested)
-                    {
-                        int n = src.Read(buf, 0, buf.Length);
-                        if (n <= 0) break;
-                        if (!firstFrame)
-                        {
-                            firstFrame = true;
-                            Interlocked.Exchange(ref _streamStartStamp, Stopwatch.GetTimestamp());
-                            Log("First frame arrived.");
-                        }
-                        net.Write(buf, 0, n);
-                        sent += n;
-                        Interlocked.Add(ref _bytesTotal, n);
-                        if (usbMode && check.ElapsedMilliseconds >= 1000)
-                        {
-                            if (!TestPhone()) { phoneGone = true; usbLost = true; break; }
-                            check.Restart();
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    if (!token.IsCancellationRequested && !_stopping)
-                    {
-                        // The phone closed the connection or the cable was unplugged: the write failed.
-                        phoneGone = true;
-                        if (!(ex is IOException) && !(ex is SocketException)) Log("Stream error: " + ex.Message);
-                    }
-                }
-                finally
-                {
-                    if (proc != null)
-                    {
-                        try { if (!proc.HasExited) proc.Kill(); } catch { }
-                        try { proc.WaitForExit(2000); } catch { }
-                    }
-                    _ffmpeg = null;
-                }
-
-                bool badExit = true;
-                if (proc != null)
-                {
-                    try { badExit = !proc.HasExited || proc.ExitCode != 0; } catch { badExit = true; }
-                    try { proc.Dispose(); } catch { }
-                }
-
-                if (firstFrame) Log("Stream ended. Sent " + (sent / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " MB.");
-                // Not a single byte was sent: find out why, then move on to the next way or give up.
-                bool didNotStart = !phoneGone && sent == 0 && badExit && !token.IsCancellationRequested;
-                if (!didNotStart) break;
-                if (capture == CaptureGpu)
-                {
-                    _capture = CaptureGdi;
-                    string why = firstError[0] == null ? "" : " (" + firstError[0] + ")";
-                    Log("GPU screen capture could not start on this PC" + why + "; using the compatible capture method instead.");
-                    continue;
-                }
-                if (enc != "x264")
-                {
-                    _activeEncoder = "x264";
-                    _encoderLabel = "CPU (libx264)";
-                    Log("Hardware encoding stopped before the first frame; using the CPU encoder instead ...");
-                    continue;
-                }
-                break;
+            _monitorIndex = _settings.MonitorIndex;
+            _restartRequested = false;
+            var ctrlStop = new CancellationTokenSource();
+            Thread ctrlThread = null;
+            if (interactive)
+            {
+                Log("Interactive VR control enabled (VSC2, monitor " + (_monitorIndex + 1) + ", remote input " + (_settings.AllowControl ? "ON" : "OFF") + ").");
+                ctrlThread = StartControlReader(net, ctrlStop.Token);
             }
 
-            lock (_statGate) { _smoothedMbps = 0; }
-            Interlocked.Exchange(ref _streamStartStamp, 0);
+            try
+            {
+                ResetStats();
+                bool streamOpen = true;
+                while (streamOpen && !token.IsCancellationRequested)
+                {
+                    _restartRequested = false;
+                    _settings.MonitorIndex = _monitorIndex;
+                    int outW, outH;
+                    GetOutputSize(_settings, out outW, out outH);
+
+                    var plans = new List<string[]>();
+                    plans.Add(new[] { _capture, _activeEncoder });
+                    if (_capture == CaptureGpu) plans.Add(new[] { CaptureGdi, _activeEncoder });
+                    if (_activeEncoder != "x264") plans.Add(new[] { CaptureGdi, "x264" });
+
+                    bool reconfigured = false;
+                    for (int attempt = 0; attempt < plans.Count; attempt++)
+                    {
+                        if (token.IsCancellationRequested) { streamOpen = false; break; }
+                        string capture = plans[attempt][0];
+                        string enc = plans[attempt][1];
+                        string encLabel = enc == _activeEncoder ? _encoderLabel : EncoderProbe.LabelForKey(enc);
+                        Emit(EnginePhase.Streaming, StateTone.Live, usbMode ? "Live over USB cable" : "Live over Wi-Fi",
+                            usbMode ? ("Streaming to " + (string.IsNullOrEmpty(_deviceName) ? "your phone" : _deviceName) + " (Monitor " + (_monitorIndex + 1) + ").")
+                                    : ("Streaming to " + _clientAddress + " (Monitor " + (_monitorIndex + 1) + ")."));
+                        string args = JoinArgs(GetFfmpegArgs(_settings, enc, _settings.Fps, outW, outH, capture));
+                        Log("Starting capture: M" + (_monitorIndex + 1) + " " + outW + "x" + outH + " @ " + _settings.Fps + " fps, " + _settings.AverageBitrate + " avg / " + _settings.MaxBitrate + " peak (" + encLabel + ", " + CaptureName(capture) + ").");
+
+                        Process proc = null;
+                        bool phoneGone = false;
+                        long sent = 0;
+                        bool firstFrame = false;
+                        string[] firstError = new string[1];
+                        try
+                        {
+                            var psi = NewProcessStart(_settings.FfmpegPath, args, _settings.BinDir);
+                            psi.RedirectStandardOutput = true;
+                            psi.RedirectStandardError = true;
+                            proc = new Process { StartInfo = psi };
+                            proc.ErrorDataReceived += (s, e) =>
+                            {
+                                if (string.IsNullOrEmpty(e.Data)) return;
+                                string line = e.Data.Trim();
+                                if (line.Length == 0) return;
+                                if (firstError[0] == null) firstError[0] = line;
+                                Log("ffmpeg: " + line);
+                            };
+                            proc.Start();
+                            _ffmpeg = proc;
+                            proc.BeginErrorReadLine();
+
+                            var src = proc.StandardOutput.BaseStream;
+                            var buf = new byte[65536];
+                            var check = Stopwatch.StartNew();
+                            while (!token.IsCancellationRequested && !_restartRequested)
+                            {
+                                int n = src.Read(buf, 0, buf.Length);
+                                if (n <= 0) break;
+                                if (!firstFrame)
+                                {
+                                    firstFrame = true;
+                                    Interlocked.Exchange(ref _streamStartStamp, Stopwatch.GetTimestamp());
+                                    Log("First frame arrived.");
+                                }
+                                net.Write(buf, 0, n);
+                                sent += n;
+                                Interlocked.Add(ref _bytesTotal, n);
+                                if (usbMode && check.ElapsedMilliseconds >= 1000)
+                                {
+                                    if (!TestPhone()) { phoneGone = true; usbLost = true; break; }
+                                    check.Restart();
+                                }
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            if (!token.IsCancellationRequested && !_stopping && !_restartRequested)
+                            {
+                                phoneGone = true;
+                                if (!(ex is IOException) && !(ex is SocketException)) Log("Stream error: " + ex.Message);
+                            }
+                        }
+                        finally
+                        {
+                            if (proc != null)
+                            {
+                                try { if (!proc.HasExited) proc.Kill(); } catch { }
+                                try { proc.WaitForExit(2000); } catch { }
+                            }
+                            _ffmpeg = null;
+                        }
+
+                        if (_restartRequested && !phoneGone && !token.IsCancellationRequested)
+                        {
+                            reconfigured = true;
+                            break;
+                        }
+
+                        bool badExit = true;
+                        if (proc != null)
+                        {
+                            try { badExit = !proc.HasExited || proc.ExitCode != 0; } catch { badExit = true; }
+                            try { proc.Dispose(); } catch { }
+                        }
+
+                        if (firstFrame) Log("Stream ended. Sent " + (sent / 1048576.0).ToString("0.0", CultureInfo.InvariantCulture) + " MB.");
+                        bool didNotStart = !phoneGone && sent == 0 && badExit && !token.IsCancellationRequested;
+                        if (!didNotStart) { streamOpen = false; break; }
+                        if (capture == CaptureGpu)
+                        {
+                            _capture = CaptureGdi;
+                            string why = firstError[0] == null ? "" : " (" + firstError[0] + ")";
+                            Log("GPU screen capture could not start on this PC" + why + "; using the compatible capture method instead.");
+                            continue;
+                        }
+                        if (enc != "x264")
+                        {
+                            _activeEncoder = "x264";
+                            _encoderLabel = "CPU (libx264)";
+                            Log("Hardware encoding stopped before the first frame; using the CPU encoder instead ...");
+                            continue;
+                        }
+                        streamOpen = false;
+                        break;
+                    }
+                    if (!reconfigured) break;
+                }
+            }
+            finally
+            {
+                try { ctrlStop.Cancel(); } catch { }
+                try { ctrlStop.Dispose(); } catch { }
+                lock (_statGate) { _smoothedMbps = 0; }
+                Interlocked.Exchange(ref _streamStartStamp, 0);
+            }
+        }
+
+        private static bool ReadExact(Stream s, byte[] buf, int count)
+        {
+            int off = 0;
+            while (off < count)
+            {
+                int n = s.Read(buf, off, count - off);
+                if (n <= 0) return false;
+                off += n;
+            }
+            return true;
+        }
+
+        private static int ReadU16BE(byte[] b, int off) { return ((b[off] & 0xff) << 8) | (b[off + 1] & 0xff); }
+        private static int ReadI16BE(byte[] b, int off) { return (short)ReadU16BE(b, off); }
+
+        private Thread StartControlReader(NetworkStream net, CancellationToken stopToken)
+        {
+            var t = new Thread(() =>
+            {
+                var hdr = new byte[4];
+                try
+                {
+                    while (!stopToken.IsCancellationRequested)
+                    {
+                        if (!ReadExact(net, hdr, 4)) break;
+                        if (hdr[0] != 0x4C) continue;
+                        byte type = hdr[1];
+                        int len = ReadU16BE(hdr, 2);
+                        if (len > 256) break;
+                        var payload = new byte[len];
+                        if (len > 0 && !ReadExact(net, payload, len)) break;
+                        HandleControlPacket(type, payload);
+                    }
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Name = "loomis-ctrl-rx";
+            t.Start();
+            return t;
+        }
+
+        private void HandleControlPacket(byte type, byte[] p)
+        {
+            switch (type)
+            {
+                case 0x01: // MouseMove (u16 u, u16 v)
+                    if (_settings.AllowControl && p.Length == 4)
+                        RemoteInput.MoveMouse(_monitorIndex, ReadU16BE(p, 0) / 65535.0, ReadU16BE(p, 2) / 65535.0);
+                    break;
+                case 0x02: // MouseButton (u8 btn, u8 down, u16 u, u16 v)
+                    if (_settings.AllowControl && p.Length == 6)
+                        RemoteInput.MouseButton(_monitorIndex, p[0], p[1] != 0, ReadU16BE(p, 2) / 65535.0, ReadU16BE(p, 4) / 65535.0);
+                    break;
+                case 0x03: // MouseScroll (i16 dx, i16 dy, u16 u, u16 v)
+                    if (_settings.AllowControl && p.Length == 8)
+                        RemoteInput.MouseScroll(_monitorIndex, ReadI16BE(p, 0), ReadI16BE(p, 2), ReadU16BE(p, 4) / 65535.0, ReadU16BE(p, 6) / 65535.0);
+                    break;
+                case 0x04: // KeyEvent (u8 down, u16 androidKeyCode, u16 metaState)
+                    if (_settings.AllowControl && p.Length == 5)
+                        RemoteInput.SendAndroidKey(p[0] != 0, ReadU16BE(p, 1), ReadU16BE(p, 3));
+                    break;
+                case 0x05: // ControlCmd
+                    if (p.Length < 1) break;
+                    byte cmd = p[0];
+                    if (cmd == 0x01 && p.Length >= 2)
+                    {
+                        var mons = RemoteInput.GetMonitors();
+                        int req = p[1];
+                        int next = (req == 255) ? (_monitorIndex + 1) % Math.Max(1, mons.Count) : Math.Max(0, Math.Min(mons.Count - 1, req));
+                        if (next != _monitorIndex)
+                        {
+                            _monitorIndex = next;
+                            _settings.MonitorIndex = next;
+                            Log("VR switched stream to monitor " + (next + 1) + " of " + mons.Count + ".");
+                            _restartRequested = true;
+                            KillFfmpeg();
+                        }
+                    }
+                    else if (cmd == 0x02 && p.Length >= 10)
+                    {
+                        _settings.Fps = Math.Max(15, Math.Min(60, (int)p[1]));
+                        _settings.MaxWidth = Math.Max(640, Math.Min(3840, ReadU16BE(p, 2)));
+                        _settings.MaxHeight = Math.Max(360, Math.Min(2160, ReadU16BE(p, 4)));
+                        double avgM = Math.Max(1.0, ReadU16BE(p, 6) / 10.0);
+                        double maxM = Math.Max(avgM, ReadU16BE(p, 8) / 10.0);
+                        _settings.AverageBitrate = Math.Round(avgM * 1000).ToString(CultureInfo.InvariantCulture) + "K";
+                        _settings.MaxBitrate = Math.Round(maxM * 1000).ToString(CultureInfo.InvariantCulture) + "K";
+                        _settings.Bufsize = Math.Round(Math.Max(1.0, maxM * 0.3) * 1000).ToString(CultureInfo.InvariantCulture) + "K";
+                        Log("VR updated quality: " + _settings.MaxWidth + "x" + _settings.MaxHeight + " @ " + _settings.Fps + " fps, " + _settings.AverageBitrate + "/" + _settings.MaxBitrate + ".");
+                        _restartRequested = true;
+                        KillFfmpeg();
+                    }
+                    else if (cmd == 0x03)
+                    {
+                        Log("VR requested fresh keyframe.");
+                        _restartRequested = true;
+                        KillFfmpeg();
+                    }
+                    break;
+            }
         }
 
         private static string FormatClient(TcpClient client)

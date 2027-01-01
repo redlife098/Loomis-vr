@@ -18,6 +18,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -52,6 +53,27 @@ class StartActivity : ComponentActivity() {
     }
     /** Result line under the backup buttons on the start screen. */
     private var statusMessage: String? = null
+    /** Custom 360° photo/video picker via Android's document picker (no storage permission needed). */
+    private val pickCustomEnv = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val mime = contentResolver.getType(uri).orEmpty()
+            val isVideo = mime.startsWith("video/")
+            val name = runCatching {
+                contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()?.substringBeforeLast('.')?.take(24) ?: if (isVideo) "Custom 360° video" else "Custom 360° photo"
+            prefs.customEnvUri = uri.toString()
+            prefs.customEnvName = name
+            prefs.customEnvIsVideo = isVideo
+            prefs.environment = if (isVideo) Environment.CUSTOM_VIDEO else Environment.CUSTOM_PHOTO
+            Toast.makeText(this, "Selected $name", Toast.LENGTH_SHORT).show()
+            render()
+        }
+    }
     /** Backup: the user picks where the one backup file is written (no storage permission needed). */
     private val exportRoom = registerForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
         if (uri != null) {
@@ -159,6 +181,83 @@ class StartActivity : ComponentActivity() {
             })
             addView(divider())
             addView(toggleRow("Keyboard click sounds", prefs.keySound) { prefs.keySound = it })
+            addView(divider())
+            addView(toggleRow("Inertia scrolling", prefs.inertiaScroll) { prefs.inertiaScroll = it })
+            addView(divider())
+            addView(toggleRow("Two-hand resize & rotate", prefs.twoHandResize) { prefs.twoHandResize = it })
+        }
+
+        card {
+            addView(label("Headset optics & custom 360° media", 17f, 700, TEXT))
+            addView(body("Dial your cardboard viewer optics live or pick a local equirectangular 360° photo or video (read-only, no storage permission)."))
+            addView(sliderRow("Eye distance (IPD)", prefs.ipdMm, 50, 78, { "$it mm" }) { prefs.ipdMm = it })
+            addView(sliderRow("Lens distance (FOV)", prefs.lensMm, 30, 65, { "${100 * 42 / it}%" }) { prefs.lensMm = it })
+            addView(sliderRow("Distortion correction", prefs.distortion, 0, 180, { "$it%" }) { prefs.distortion = it })
+            addView(sliderRow("Render quality", prefs.renderScale, 80, 160, { "$it%" }) { prefs.renderScale = it })
+            addView(sliderRow("Chromatic fix", prefs.chroma + 20, 0, 40, { "${it - 20}" }) { prefs.chroma = it - 20 })
+            addView(divider())
+            addView(toggleRow("Show Perf & Thermal HUD in VR", prefs.perfHud) { prefs.perfHud = it })
+            addView(divider())
+            val envActions = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            envActions.addView(pill("Pick 360° photo/video…", Pill.Tinted) {
+                pickCustomEnv.launch(arrayOf("image/*", "video/*"))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            if (prefs.customEnvUri.isNotEmpty()) {
+                envActions.addView(pill("Clear", Pill.Tinted) {
+                    prefs.customEnvUri = ""
+                    prefs.customEnvName = "Custom 360°"
+                    prefs.customEnvIsVideo = false
+                    if (prefs.environment == Environment.CUSTOM_PHOTO || prefs.environment == Environment.CUSTOM_VIDEO) {
+                        prefs.environment = Environment.PHOTO_BASE
+                    }
+                    render()
+                }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { minimumWidth = dp(86) })
+            }
+            addView(envActions, params(top = 8))
+            if (prefs.customEnvUri.isNotEmpty()) {
+                addView(label("Custom: ${prefs.customEnvName} (${if (prefs.customEnvIsVideo) "video" else "photo"})", 13f, 500, TEXT_2).apply {
+                    setPadding(dp(2), dp(8), 0, 0)
+                })
+            }
+        }
+
+        card {
+            addView(label("Floating keyboard & workspace", 17f, 700, TEXT))
+            addView(body("Customize keyboard theme, layout, quick snippets, and default window curvature/opacity/DPI."))
+            addView(sliderRow("Default window curve", prefs.defaultCurvePct, 0, 100, { "$it%" }) { prefs.defaultCurvePct = it })
+            addView(sliderRow("Default window opacity", prefs.defaultOpacityPct, 35, 100, { "$it%" }) { prefs.defaultOpacityPct = it })
+            addView(sliderRow("Default app DPI", prefs.defaultDpi, AppWindowProfile.MIN_DPI, AppWindowProfile.MAX_DPI, { "$it dpi" }) { prefs.defaultDpi = it })
+            addView(sliderRow("Keyboard scale", prefs.kbScalePct, 70, 125, { "$it%" }) { prefs.kbScalePct = it })
+            addView(divider())
+            val kbRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            val themes = KeyboardTheme.entries
+            kbRow.addView(pill("Theme: ${themes[prefs.kbTheme.coerceIn(0, themes.lastIndex)].label}", Pill.Tinted) {
+                prefs.kbTheme = (prefs.kbTheme + 1) % themes.size
+                render()
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            val layouts = KeyboardLayoutMode.entries
+            kbRow.addView(pill("Layout: ${layouts[prefs.kbLayout.coerceIn(0, layouts.lastIndex)].label}", Pill.Tinted) {
+                prefs.kbLayout = (prefs.kbLayout + 1) % layouts.size
+                render()
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(kbRow, params(top = 6))
+            addView(label("Quick snippets (one per line)", 13f, 500, TEXT_3).apply { setPadding(0, dp(12), 0, dp(6)) })
+            val snipInput = EditText(this@StartActivity).apply {
+                setText(KeyboardSnippets.format(KeyboardSnippets.parse(prefs.kbSnippetsRaw)))
+                setTextColor(TEXT)
+                textSize = 14f
+                typeface = resources.getFont(R.font.inter)
+                minLines = 3
+                maxLines = 6
+                gravity = Gravity.TOP or Gravity.START
+                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(FIELD) }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            addView(snipInput, MATCH_PARENT, WRAP_CONTENT)
+            addView(pill("Save snippets", Pill.Tinted) {
+                prefs.kbSnippetsRaw = KeyboardSnippets.format(snipInput.text.toString().lines())
+                Toast.makeText(this@StartActivity, "Snippets saved", Toast.LENGTH_SHORT).show()
+            }, params(top = 8))
         }
 
         card {
@@ -172,6 +271,52 @@ class StartActivity : ComponentActivity() {
             addView(label(SpatialStore.summary(this@StartActivity), 14f, 500, TEXT_3).apply { setPadding(0, dp(2), 0, dp(10)) })
             addView(divider())
             addView(toggleRow("Scan the room on entry", prefs.room) { prefs.room = it })
+            addView(divider())
+            val cat = SpatialStore.loadCatalog(this@StartActivity)
+            val vizModes = RoomVisualizerMode.entries
+            addView(pill("Visualizer: ${vizModes[prefs.roomVisualizer.coerceIn(0, vizModes.lastIndex)].label}", Pill.Tinted) {
+                prefs.roomVisualizer = (prefs.roomVisualizer + 1) % vizModes.size
+                render()
+            }, params(top = 6, bottom = 6))
+            if (cat.rooms.isNotEmpty()) {
+                addView(label("Saved rooms (${cat.rooms.size})", 13f, 500, TEXT_3).apply { setPadding(0, dp(6), 0, dp(4)) })
+                for (rp in cat.rooms) {
+                    val active = rp.id == cat.activeId
+                    val row = LinearLayout(this@StartActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(4), 0, dp(4))
+                    }
+                    row.addView(pill("${if (active) "● " else ""}${rp.name} (${rp.wallCount}p)", if (active) Pill.Primary else Pill.Tinted) {
+                        SpatialStore.switchRoom(this@StartActivity, rp.id)
+                        Toast.makeText(this@StartActivity, "Active room: ${rp.name}", Toast.LENGTH_SHORT).show()
+                        render()
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+                    row.addView(pill("Del", Pill.Tinted) {
+                        SpatialStore.deleteRoom(this@StartActivity, rp.id)
+                        render()
+                    }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { minimumWidth = dp(58) })
+                    addView(row)
+                }
+            }
+            val newRoomRow = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            val newRoomName = EditText(this@StartActivity).apply {
+                hint = "New room name (e.g. Desk)"
+                setHintTextColor(TEXT_3)
+                setTextColor(TEXT)
+                textSize = 14f
+                isSingleLine = true
+                background = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(FIELD) }
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            newRoomRow.addView(newRoomName, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            newRoomRow.addView(pill("+ Add", Pill.Tinted) {
+                val nm = newRoomName.text.toString().trim().ifEmpty { "Room ${cat.rooms.size + 1}" }
+                SpatialStore.createRoom(this@StartActivity, nm)
+                Toast.makeText(this@StartActivity, "Created $nm — start VR to scan", Toast.LENGTH_SHORT).show()
+                render()
+            }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { minimumWidth = dp(76) })
+            addView(newRoomRow, params(top = 8, bottom = 6))
             addView(divider())
             val actions = LinearLayout(this@StartActivity).apply { orientation = LinearLayout.HORIZONTAL }
             actions.addView(pill("Back up room…", Pill.Tinted) {
@@ -266,6 +411,8 @@ class StartActivity : ComponentActivity() {
             }
             addView(status)
             addView(divider().apply { (layoutParams as LinearLayout.LayoutParams).topMargin = dp(12) })
+            addView(toggleRow("Control PC from VR (mouse & keys)", prefs.pcInteractive) { prefs.pcInteractive = it })
+            addView(divider())
             addView(toggleRow("Open PC screen when VR starts", prefs.pcAuto) { prefs.pcAuto = it })
         }
 
@@ -344,6 +491,41 @@ class StartActivity : ComponentActivity() {
     private fun divider() = View(this).apply {
         setBackgroundColor(SEPARATOR)
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, maxOf(1, (resources.displayMetrics.density * 0.6f).toInt()))
+    }
+
+    /** One slider row: title + live formatted value above a crisp seek bar. */
+    private fun sliderRow(
+        title: String,
+        value: Int,
+        min: Int,
+        max: Int,
+        fmt: (Int) -> String,
+        onChange: (Int) -> Unit,
+    ): View {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val valueLabel = label(fmt(value), 14f, 600, TEXT_2)
+        top.addView(label(title, 15f, 500, TEXT), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        top.addView(valueLabel)
+        val bar = SeekBar(this).apply {
+            this.max = (max - min).coerceAtLeast(1)
+            progress = (value - min).coerceIn(0, this.max)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = min + p
+                    valueLabel.text = fmt(v)
+                    if (fromUser) onChange(v)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) = Unit
+                override fun onStopTrackingTouch(sb: SeekBar?) = Unit
+            })
+        }
+        wrap.addView(top)
+        wrap.addView(bar, params(top = 4))
+        return wrap
     }
 
     /** One settings row: white title on the left, switch on the right. */

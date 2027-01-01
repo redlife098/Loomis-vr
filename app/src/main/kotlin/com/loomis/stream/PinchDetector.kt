@@ -19,21 +19,28 @@ class PinchDetector(private val sink: Sink) {
     private var closedFrames = 0
     private var openFrames = 0
     private var missing = 0
+    private var closeThresh = CLOSE
+    private var openThresh = OPEN
+
+    fun setThresholds(close: Float, open: Float) {
+        closeThresh = close.coerceIn(0.20f, 0.48f)
+        openThresh = open.coerceIn(closeThresh + 0.06f, 0.68f)
+    }
 
     /** [gap]: thumb-to-index fingertip distance / palm size, measured in 3D. */
     fun update(tips: FloatArray, gap: Float, depth: Float, palm: Float = 0f) {
         missing = 0
         seen = true
-        sink.onHand(tips, ((FAR - gap) / (FAR - CLOSE)).coerceIn(0f, 1f), depth, palm)
+        sink.onHand(tips, ((FAR - gap) / (FAR - closeThresh)).coerceIn(0f, 1f), depth, palm)
         if (!down) {
-            closedFrames = if (gap < CLOSE) closedFrames + 1 else 0
+            closedFrames = if (gap < closeThresh) closedFrames + 1 else 0
             if (closedFrames >= 2) {
                 down = true
                 openFrames = 0
                 sink.onPinchDown()
             }
         } else {
-            openFrames = if (gap > OPEN) openFrames + 1 else 0
+            openFrames = if (gap > openThresh) openFrames + 1 else 0
             if (openFrames >= 2) release()
         }
     }

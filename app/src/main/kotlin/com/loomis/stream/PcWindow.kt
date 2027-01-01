@@ -10,7 +10,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * (see [PcStream]) and lands in the same kind of external texture app windows use.
  * GL thread only; worker callbacks are posted back to the GL thread through [post].
  */
-class PcWindow(private val host: String, private val port: Int, private val post: (() -> Unit) -> Unit) : Window3D() {
+class PcWindow(
+    private val host: String,
+    private val port: Int,
+    private val post: (() -> Unit) -> Unit,
+    var interactive: Boolean = true,
+) : Window3D() {
     private val texture = SurfaceTexture(tex)
     private val surface = Surface(texture)
     private val frameReady = AtomicBoolean()
@@ -19,6 +24,10 @@ class PcWindow(private val host: String, private val port: Int, private val post
     private var generation = 0
     private var resized = false
     private var active = false
+    /** When true, primary clicks/taps on the PC window send right-click instead of left-click. */
+    var rightClickMode = false
+    private var pointerButtonDown = -1
+    private var lastMoveAt = 0L
     @Volatile private var state = PcStream.State.CONNECTING
     @Volatile private var detail = "Not connected"
     /** Counts failed connection attempts, so the UI can tell a new failure from an old one. */
@@ -26,6 +35,16 @@ class PcWindow(private val host: String, private val port: Int, private val post
         private set
     @Volatile private var videoW = 0
     @Volatile private var videoH = 0
+    @Volatile var statsFps = 0
+        private set
+    @Volatile var statsDropped = 0
+        private set
+    @Volatile var statsDecodeMs = 0
+        private set
+    @Volatile var statsDecodeMaxMs = 0
+        private set
+    private var lastU = 0.5f
+    private var lastV = 0.5f
 
     /** Called on the GL thread whenever the connection state or the video size changes. */
     var onChanged: (() -> Unit)? = null
@@ -67,11 +86,87 @@ class PcWindow(private val host: String, private val port: Int, private val post
         if (on) startStream() else stop(join = true, reset = true)
     }
 
-    /** Drops the current connection and connects again. */
+    /** Drops the current connection and connects again (applies interactive toggle changes too). */
     fun reconnect() {
         if (closed) return
         stop(join = true, reset = false)
         if (active) startStream()
+    }
+
+    /** Sends a remote mouse move onto the captured monitor (normalized 0..1). */
+    fun sendMouseMove(u: Float, v: Float) {
+        if (!interactive) return
+        lastU = u.coerceIn(0f, 1f)
+        lastV = v.coerceIn(0f, 1f)
+        client?.sendControl(PcControlCodec.mouseMove(lastU, lastV))
+    }
+
+    /** Sends a relative trackpad cursor delta onto the PC monitor. */
+    fun sendRelativeMove(du: Float, dv: Float) {
+        sendMouseMove(lastU + du, lastV + dv)
+    }
+
+    fun sendMouseButton(button: Int, down: Boolean, u: Float = lastU, v: Float = lastV) {
+        if (!interactive) return
+        lastU = u.coerceIn(0f, 1f)
+        lastV = v.coerceIn(0f, 1f)
+        client?.sendControl(PcControlCodec.mouseButton(button, down, lastU, lastV))
+    }
+
+    fun sendKey(down: Boolean, keyCode: Int, metaState: Int = 0): Boolean {
+        if (!interactive || client == null) return false
+        client?.sendControl(PcControlCodec.key(down, keyCode, metaState))
+        return true
+    }
+
+    fun switchMonitor(monitorIndex: Int) {
+        if (!interactive) return
+        client?.sendControl(PcControlCodec.switchMonitor(monitorIndex))
+    }
+
+    fun applyQuality(preset: PcStreamProtocol.QualityPreset) {
+        if (!interactive) return
+        client?.sendControl(PcControlCodec.setQuality(preset.fps, preset.maxWidth, preset.maxHeight, preset.avgMbpsX10, preset.maxMbpsX10))
+    }
+
+    fun requestKeyframe() {
+        if (!interactive) return
+        client?.sendControl(PcControlCodec.requestKeyframe())
+    }
+
+    override fun touchDown(u: Float, v: Float, hand: Boolean) {
+        if (!interactive) return
+        val btn = if (rightClickMode) PcStreamProtocol.BUTTON_RIGHT else PcStreamProtocol.BUTTON_LEFT
+        pointerButtonDown = btn
+        lastMoveAt = android.os.SystemClock.uptimeMillis()
+        sendMouseButton(btn, true, u, v)
+    }
+
+    override fun touchMove(u: Float, v: Float) {
+        if (!interactive) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastMoveAt < 12L) return
+        lastMoveAt = now
+        sendMouseMove(u, v)
+    }
+
+    override fun touchUp() {
+        if (!interactive) return
+        val btn = if (pointerButtonDown >= 0) pointerButtonDown else PcStreamProtocol.BUTTON_LEFT
+        pointerButtonDown = -1
+        sendMouseButton(btn, false, lastU, lastV)
+        // One-shot right click returns cleanly to left click for the next tap.
+        if (rightClickMode) {
+            rightClickMode = false
+            onChanged?.invoke()
+        }
+    }
+
+    override fun scroll(u: Float, v: Float, h: Float, amount: Float) {
+        if (!interactive) return
+        lastU = u.coerceIn(0f, 1f)
+        lastV = v.coerceIn(0f, 1f)
+        client?.sendControl(PcControlCodec.mouseScroll(h, amount, lastU, lastV))
     }
 
     private fun startStream() {
@@ -112,7 +207,15 @@ class PcWindow(private val host: String, private val port: Int, private val post
                 }
                 onChanged?.invoke()
             }
-        })
+
+            override fun onStats(fps: Int, dropped: Int, decodeAvgMs: Int, decodeMaxMs: Int) {
+                if (closed || id != generation) return
+                statsFps = fps
+                statsDropped = dropped
+                statsDecodeMs = decodeAvgMs
+                statsDecodeMaxMs = decodeMaxMs
+            }
+        }, interactive = interactive)
         client = stream
         stream.start()
         onChanged?.invoke()

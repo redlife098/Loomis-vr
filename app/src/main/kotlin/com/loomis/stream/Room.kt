@@ -26,7 +26,12 @@ import kotlin.math.sqrt
  */
 class Room(private val context: Context) {
     /** [matrix]: from surface space (x-z plane, y normal) to the scene. */
-    class Wall(val matrix: FloatArray, val polygon: FloatArray, val vertical: Boolean) {
+    class Wall(
+        val matrix: FloatArray,
+        val polygon: FloatArray,
+        val vertical: Boolean,
+        val kind: Int = if (vertical) RoomPlane.KIND_WALL else RoomPlane.KIND_SURFACE,
+    ) {
         val inverse = FloatArray(16).also { Matrix.invertM(it, 0, matrix, 0) }
         val buffer: FloatBuffer = Gl.floats(polygon)
     }
@@ -52,6 +57,8 @@ class Room(private val context: Context) {
     private val liveCloud = HashMap<Long, RoomPoint>()
     /** Reusable buffer for reading ARCore's point cloud (see [collectPoints]). */
     private var cloudBuf = FloatArray(0)
+    private var cloudRenderBuf: FloatBuffer? = null
+    private var cloudRenderCount = -1
     private var savedIndex: RoomAlign.PointIndex? = null
     private var lastLocateLog = ""
     /** The saved-room search runs on this single background thread, never on the render thread. */
@@ -69,6 +76,24 @@ class Room(private val context: Context) {
     @Volatile private var solveFound: RoomAlign.Result? = null
     val pointCount get() = cloud.size
     val liveCloudSize get() = liveCloud.size
+
+    /** Cached GL buffer of sparse 3D points (x,y,z triplets) in scene space for the wireframe visualizer. */
+    fun pointCloudBuffer(): Pair<FloatBuffer, Int>? {
+        val n = cloud.size
+        if (n == 0) return null
+        if (cloudRenderBuf == null || cloudRenderCount != n) {
+            val arr = FloatArray(n * 3)
+            var i = 0
+            for (p in cloud.values) {
+                arr[i++] = p[0]
+                arr[i++] = p[1]
+                arr[i++] = p[2]
+            }
+            cloudRenderBuf = Gl.floats(arr)
+            cloudRenderCount = n
+        }
+        return cloudRenderBuf?.let { it to cloudRenderCount }
+    }
     /** 36 bits: 12 heading sectors x 3 elevation bands (down, level, up) looked at while tracking was good. */
     private var lookMask = 0L
     /** 12 heading sectors in which a wall surface was found. */
@@ -404,6 +429,28 @@ class Room(private val context: Context) {
         Log.i(TAG, "saved room: ${saved?.walls?.size ?: 0} surfaces, ${saved?.points?.size ?: 0} points, walls=$savedMatchable")
     }
 
+    /** Switches the in-memory saved room map to [text] (e.g., when picking another named room). */
+    fun switchToSavedMap(text: String?) {
+        cancelSolve()
+        locating = false
+        mapLocked = false
+        scanning = false
+        locked = null
+        savedThisSession = false
+        adopted = false
+        walls = emptyList()
+        cloud.clear()
+        cloudRenderCount = -1
+        liveCloud.clear()
+        learned.clear()
+        learnPts.clear()
+        learnedDirty = false
+        saved = text?.let { RoomMap.parse(it) }
+        savedMatchable = saved?.canMatch() == true
+        savedIndex = saved?.points?.takeIf { it.isNotEmpty() }?.let { RoomAlign.PointIndex(it) }
+        Log.i(TAG, "switched saved room: ${saved?.walls?.size ?: 0} surfaces, ${saved?.points?.size ?: 0} points")
+    }
+
     /** Looks for the [saved] room silently, in the background. Does nothing if no room was saved yet. */
     fun beginLocate() {
         val map = saved ?: return
@@ -725,8 +772,10 @@ class Room(private val context: Context) {
             plane.centerPose.toMatrix(local, 0)
             Matrix.multiplyMM(m, 0, sceneFromAr, 0, local, 0)
             sum += Geometry.area(points)
-            list += Wall(m, points, plane.type == Plane.Type.VERTICAL)
-            if (map != null || learning) raw += rawPlane(local, points, plane.type == Plane.Type.VERTICAL)
+            val isVert = plane.type == Plane.Type.VERTICAL
+            val pKind = if (isVert) RoomPlane.KIND_WALL else RoomPlane.KIND_SURFACE
+            list += Wall(m, points, isVert, pKind)
+            if (map != null || learning) raw += rawPlane(local, points, isVert)
         }
         if (locating && map != null && tryLock(map, raw)) return
         classify(list)
@@ -833,7 +882,7 @@ class Room(private val context: Context) {
                 }
             }
             val mapped = RoomPlane(c, p.vertical, p.kind)
-            list += Wall(surfaceMatrix(mapped), mapped.uv.copyOf(), mapped.vertical)
+            list += Wall(surfaceMatrix(mapped), mapped.uv.copyOf(), mapped.vertical, mapped.kind)
         }
         walls = list
         mapLocked = true
@@ -1023,7 +1072,7 @@ class Room(private val context: Context) {
     /** Turns the learned surfaces into the walls used for grabbing, pushing and snapping. */
     private fun rebuildWallsFromLearned() {
         val list = ArrayList<Wall>(learned.size)
-        for (p in learned) list += Wall(surfaceMatrix(p), p.uv.copyOf(), p.vertical)
+        for (p in learned) list += Wall(surfaceMatrix(p), p.uv.copyOf(), p.vertical, p.kind)
         walls = list
     }
 

@@ -19,8 +19,48 @@ object PcStreamProtocol {
     /** True for a host that came from [USB_ALIAS]. */
     fun isUsb(host: String) = host == USB_HOST
 
-    /** "VSC1": lets the PC sender check that the client is the Loomis screen viewer. */
+    /** "VSC1": lets the PC sender check that the client is the Loomis screen viewer (view-only legacy). */
     val HELLO = byteArrayOf('V'.code.toByte(), 'S'.code.toByte(), 'C'.code.toByte(), '1'.code.toByte())
+    /**
+     * "VSC2": bidirectional control mode. The server still writes pure raw H.264 Annex B on the same socket,
+     * while the phone may send compact framed input/monitor/quality messages ([PcControlCodec]).
+     * Legacy scripts ignore client bytes and keep streaming H.264 normally.
+     */
+    val HELLO_V2 = byteArrayOf('V'.code.toByte(), 'S'.code.toByte(), 'C'.code.toByte(), '2'.code.toByte())
+
+    /** Frame magic byte ('L') for phone -> PC control packets. */
+    const val CTRL_MAGIC: Byte = 0x4C
+    const val CTRL_MOUSE_MOVE: Byte = 0x01
+    const val CTRL_MOUSE_BUTTON: Byte = 0x02
+    const val CTRL_MOUSE_SCROLL: Byte = 0x03
+    const val CTRL_KEY: Byte = 0x04
+    const val CTRL_COMMAND: Byte = 0x05
+
+    const val CMD_SWITCH_MONITOR: Byte = 0x01
+    const val CMD_SET_QUALITY: Byte = 0x02
+    const val CMD_REQUEST_KEYFRAME: Byte = 0x03
+    const val MONITOR_NEXT: Int = 255
+
+    const val BUTTON_LEFT: Int = 0
+    const val BUTTON_RIGHT: Int = 1
+    const val BUTTON_MIDDLE: Int = 2
+
+    data class QualityPreset(
+        val id: String,
+        val label: String,
+        val fps: Int,
+        val maxWidth: Int,
+        val maxHeight: Int,
+        val avgMbpsX10: Int,
+        val maxMbpsX10: Int,
+    )
+
+    val QUALITY_PRESETS = listOf(
+        QualityPreset("low", "Low 720p30", 30, 1280, 720, 40, 40),
+        QualityPreset("bal", "720p60", 60, 1280, 720, 80, 80),
+        QualityPreset("high", "1080p60", 60, 1920, 1080, 100, 160),
+        QualityPreset("ultra", "1440p60", 60, 2560, 1440, 140, 220),
+    )
 
     /** Parses "ip", "ip:port", "[ipv6]:port" or "usb"; a missing port becomes [DEFAULT_PORT]. Returns null if invalid. */
     fun parseAddress(input: String, defaultPort: Int = DEFAULT_PORT): Pair<String, Int>? {
@@ -372,5 +412,99 @@ class AnnexBSplitter(private val onAccessUnit: (ByteArray) -> Unit) {
         if (nalStart >= 0) nalStart -= keep
         if (auStart >= 0) auStart -= keep
         scan = max(0, scan - keep)
+    }
+}
+
+/**
+ * Wire codec for optional phone -> PC control frames carried on the same TCP socket after [PcStreamProtocol.HELLO_V2].
+ * Frame layout: [CTRL_MAGIC (0x4C)] [type (u8)] [length (u16 BE)] [payload (length bytes)].
+ * All coordinates are normalized 0..1 mapped to 0..65535 on the wire, independent of monitor resolution.
+ */
+object PcControlCodec {
+    private const val HEADER_SIZE = 4
+
+    fun normToU16(v: Float): Int = (v.coerceIn(0f, 1f) * 65535f + 0.5f).toInt().coerceIn(0, 65535)
+    fun u16ToNorm(v: Int): Float = (v and 0xffff) / 65535f
+
+    private fun frame(type: Byte, payload: ByteArray): ByteArray {
+        val out = ByteArray(HEADER_SIZE + payload.size)
+        out[0] = PcStreamProtocol.CTRL_MAGIC
+        out[1] = type
+        out[2] = ((payload.size ushr 8) and 0xff).toByte()
+        out[3] = (payload.size and 0xff).toByte()
+        System.arraycopy(payload, 0, out, HEADER_SIZE, payload.size)
+        return out
+    }
+
+    private fun putU16(dst: ByteArray, off: Int, v: Int) {
+        dst[off] = ((v ushr 8) and 0xff).toByte()
+        dst[off + 1] = (v and 0xff).toByte()
+    }
+
+    private fun putI16(dst: ByteArray, off: Int, v: Int) {
+        val c = v.coerceIn(-32768, 32767)
+        putU16(dst, off, c and 0xffff)
+    }
+
+    fun mouseMove(u: Float, v: Float): ByteArray {
+        val p = ByteArray(4)
+        putU16(p, 0, normToU16(u))
+        putU16(p, 2, normToU16(v))
+        return frame(PcStreamProtocol.CTRL_MOUSE_MOVE, p)
+    }
+
+    fun mouseButton(button: Int, down: Boolean, u: Float, v: Float): ByteArray {
+        val p = ByteArray(6)
+        p[0] = (button and 0xff).toByte()
+        p[1] = if (down) 1 else 0
+        putU16(p, 2, normToU16(u))
+        putU16(p, 4, normToU16(v))
+        return frame(PcStreamProtocol.CTRL_MOUSE_BUTTON, p)
+    }
+
+    fun mouseScroll(dx: Float, dy: Float, u: Float, v: Float): ByteArray {
+        val p = ByteArray(8)
+        putI16(p, 0, (dx * 120f).toInt())
+        putI16(p, 2, (dy * 120f).toInt())
+        putU16(p, 4, normToU16(u))
+        putU16(p, 6, normToU16(v))
+        return frame(PcStreamProtocol.CTRL_MOUSE_SCROLL, p)
+    }
+
+    fun key(down: Boolean, keyCode: Int, metaState: Int): ByteArray {
+        val p = ByteArray(5)
+        p[0] = if (down) 1 else 0
+        putU16(p, 1, keyCode and 0xffff)
+        putU16(p, 3, metaState and 0xffff)
+        return frame(PcStreamProtocol.CTRL_KEY, p)
+    }
+
+    fun switchMonitor(monitorIndex: Int): ByteArray =
+        frame(PcStreamProtocol.CTRL_COMMAND, byteArrayOf(PcStreamProtocol.CMD_SWITCH_MONITOR, (monitorIndex and 0xff).toByte()))
+
+    fun setQuality(fps: Int, maxWidth: Int, maxHeight: Int, avgMbpsX10: Int, maxMbpsX10: Int): ByteArray {
+        val p = ByteArray(10)
+        p[0] = PcStreamProtocol.CMD_SET_QUALITY
+        p[1] = fps.coerceIn(15, 60).toByte()
+        putU16(p, 2, maxWidth.coerceIn(640, 3840))
+        putU16(p, 4, maxHeight.coerceIn(360, 2160))
+        putU16(p, 6, avgMbpsX10.coerceIn(10, 400))
+        putU16(p, 8, maxMbpsX10.coerceIn(10, 500))
+        return frame(PcStreamProtocol.CTRL_COMMAND, p)
+    }
+
+    fun requestKeyframe(): ByteArray =
+        frame(PcStreamProtocol.CTRL_COMMAND, byteArrayOf(PcStreamProtocol.CMD_REQUEST_KEYFRAME))
+
+    /** Decoded frame returned by [decode] (used in tests and protocol tooling). */
+    class Frame(val type: Byte, val payload: ByteArray)
+
+    fun decode(bytes: ByteArray, offset: Int = 0, available: Int = bytes.size - offset): Frame? {
+        if (available < HEADER_SIZE) return null
+        if (bytes[offset] != PcStreamProtocol.CTRL_MAGIC) return null
+        val type = bytes[offset + 1]
+        val len = ((bytes[offset + 2].toInt() and 0xff) shl 8) or (bytes[offset + 3].toInt() and 0xff)
+        if (available < HEADER_SIZE + len) return null
+        return Frame(type, bytes.copyOfRange(offset + HEADER_SIZE, offset + HEADER_SIZE + len))
     }
 }

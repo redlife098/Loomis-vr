@@ -389,6 +389,58 @@ class PcStreamProtocolTest {
         assertNull(PcStreamProtocol.findNal(second, 7))
     }
 
+    // ---------------------------------------------------------------- VSC2 control codec
+
+    @Test
+    fun helloV2MatchesFourBytes() {
+        assertEquals("VSC2", String(PcStreamProtocol.HELLO_V2, Charsets.US_ASCII))
+        assertEquals("VSC1", String(PcStreamProtocol.HELLO, Charsets.US_ASCII))
+    }
+
+    @Test
+    fun controlFramesRoundTripAndValidate() {
+        val mv = PcControlCodec.mouseMove(0.25f, 0.75f)
+        val decMv = PcControlCodec.decode(mv)!!
+        assertEquals(PcStreamProtocol.CTRL_MOUSE_MOVE, decMv.type)
+        assertEquals(4, decMv.payload.size)
+        val u = ((decMv.payload[0].toInt() and 0xff) shl 8) or (decMv.payload[1].toInt() and 0xff)
+        val v = ((decMv.payload[2].toInt() and 0xff) shl 8) or (decMv.payload[3].toInt() and 0xff)
+        assertEquals(0.25f, PcControlCodec.u16ToNorm(u), 1e-3f)
+        assertEquals(0.75f, PcControlCodec.u16ToNorm(v), 1e-3f)
+
+        val btn = PcControlCodec.mouseButton(PcStreamProtocol.BUTTON_RIGHT, true, 1.5f, -0.5f)
+        val decBtn = PcControlCodec.decode(btn)!!
+        assertEquals(PcStreamProtocol.CTRL_MOUSE_BUTTON, decBtn.type)
+        assertEquals(PcStreamProtocol.BUTTON_RIGHT, decBtn.payload[0].toInt())
+        assertEquals(1, decBtn.payload[1].toInt())
+        // Clamped endpoints: 1.5 -> 65535, -0.5 -> 0
+        assertEquals(0xff, decBtn.payload[2].toInt() and 0xff)
+        assertEquals(0, decBtn.payload[4].toInt() and 0xff)
+
+        val scr = PcControlCodec.mouseScroll(-1f, 2f, 0.5f, 0.5f)
+        assertEquals(8, PcControlCodec.decode(scr)!!.payload.size)
+
+        val key = PcControlCodec.key(true, 29, 0x1000)
+        val decKey = PcControlCodec.decode(key)!!
+        assertEquals(PcStreamProtocol.CTRL_KEY, decKey.type)
+        assertEquals(29, ((decKey.payload[1].toInt() and 0xff) shl 8) or (decKey.payload[2].toInt() and 0xff))
+
+        val mon = PcControlCodec.switchMonitor(PcStreamProtocol.MONITOR_NEXT)
+        val decMon = PcControlCodec.decode(mon)!!
+        assertEquals(PcStreamProtocol.CMD_SWITCH_MONITOR, decMon.payload[0])
+        assertEquals(255, decMon.payload[1].toInt() and 0xff)
+
+        val q = PcControlCodec.setQuality(60, 1920, 1080, 100, 160)
+        assertEquals(10, PcControlCodec.decode(q)!!.payload.size)
+
+        val kf = PcControlCodec.requestKeyframe()
+        assertEquals(PcStreamProtocol.CMD_REQUEST_KEYFRAME, PcControlCodec.decode(kf)!!.payload[0])
+
+        // Truncated or bad magic must return null.
+        assertNull(PcControlCodec.decode(mv, 0, mv.size - 1))
+        assertNull(PcControlCodec.decode(byteArrayOf(0x00, 0x01, 0x00, 0x00)))
+    }
+
     // ---------------------------------------------------------------- helpers
 
     private fun hex(s: String): ByteArray {

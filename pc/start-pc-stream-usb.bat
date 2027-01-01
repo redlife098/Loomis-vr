@@ -42,6 +42,8 @@ set "INTRA=1"
 rem Encoder: auto = Intel Quick Sync (graphics chip), else AMD hardware encoder, else the CPU.
 rem Set to x264 to force the CPU encoder, amf to require AMD hardware, or qsv to require Quick Sync.
 set "ENCODER=auto"
+rem Monitor to capture (0 = primary display, 1 = second display, ...).
+set "MONITOR=0"
 
 rem ---- Find ffmpeg: next to this file first, then PATH, then WinGet's links folder ----
 set "FFMPEG=ffmpeg"
@@ -156,7 +158,7 @@ echo  Keep this window open while sharing. Press Ctrl+C or close it to stop.
 echo ------------------------------------------------------------
 
 :loop
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0pc-stream-usb.ps1" -Ffmpeg "%FFMPEG%" -Adb "%ADB%" -Port %PORT% -Fps %FPS% -Width %OW% -Height %OH% -Bitrate %BITRATE% -AvgBitrate %AVGBITRATE% -Bufsize %BUFSIZE% -Intra %INTRA% -Encoder %ENCODER%
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0pc-stream-usb.ps1" -Ffmpeg "%FFMPEG%" -Adb "%ADB%" -Port %PORT% -Fps %FPS% -Width %OW% -Height %OH% -Bitrate %BITRATE% -AvgBitrate %AVGBITRATE% -Bufsize %BUFSIZE% -Intra %INTRA% -Encoder %ENCODER% -Monitor %MONITOR%
 if errorlevel 2 (
     pause
     exit /b 1

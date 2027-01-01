@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "feat/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Android unit tests & debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK platform
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "build-tools;35.0.0" || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list | grep "platforms;android-"
+
+      - name: Run unit tests and build debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug --stacktrace
+
+      - name: Upload unit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: loomis-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  windows-companion:
+    name: Windows LoomisStream & PS1 syntax check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Parse PowerShell streaming scripts
+        shell: powershell
+        run: |
+          foreach ($file in @("pc\pc-stream-usb.ps1", "pc\pc-stream-gpu.ps1", "pc\loomisstream-src\build.ps1")) {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$null, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$file : $_" }
+              exit 1
+            }
+            Write-Host "OK: $file"
+          }
+
+      - name: Build LoomisStream (no bundled binaries)
+        shell: powershell
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "LoomisStream-ci"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $outExe = Join-Path $outDir "LoomisStream.exe"
+          & powershell -NoProfile -ExecutionPolicy Bypass -File pc\loomisstream-src\build.ps1 -SkipResources -Out $outExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload LoomisStream CI build
+        uses: actions/upload-artifact@v4
+        with:
+          name: loomis-stream-ci-exe
+          path: ${{ runner.temp }}\LoomisStream-ci\LoomisStream.exe
+          if-no-files-found: error

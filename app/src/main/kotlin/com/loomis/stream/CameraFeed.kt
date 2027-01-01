@@ -42,7 +42,29 @@ class CameraFeed(
     private val pinch: PinchDetector,
     private val onFrame: () -> Unit,
     private val onError: (String) -> Unit,
+    private val pinch2: PinchDetector? = null,
 ) {
+    /** Desired max hand count (2 enables two-hand pinch resize/rotate). */
+    @Volatile private var wantTwoHands = false
+    @Volatile private var currentNumHands = 1
+
+    fun setGestureParams(params: GestureParams) {
+        pinch.setThresholds(params.pinchClose, params.pinchOpen)
+        pinch2?.setThresholds(params.pinchClose, params.pinchOpen)
+        val want = params.twoHandEnabled && pinch2 != null
+        if (want != wantTwoHands) {
+            wantTwoHands = want
+            worker.execute {
+                val targetHands = if (wantTwoHands) 2 else 1
+                if (targetHands != currentNumHands) {
+                    landmarker?.close()
+                    landmarker = null
+                    currentNumHands = targetHands
+                    if (!wantTwoHands) pinch2?.reset()
+                }
+            }
+        }
+    }
     /** While room scanning owns the camera, frames come from outside. */
     private val busy = AtomicBoolean()
     /** Set every frame by the renderer: true while look-to-type is on (gaze on the keyboard), so the hand model is skipped. */
@@ -419,7 +441,12 @@ class CameraFeed(
     }
 
     fun handsStopped() {
-        runCatching { worker.execute { pinch.reset() } }
+        runCatching {
+            worker.execute {
+                pinch.reset()
+                pinch2?.reset()
+            }
+        }
     }
 
     private fun detect(source: Bitmap, project: (Float, Float, FloatArray, Int) -> Unit) {
@@ -445,44 +472,53 @@ class CameraFeed(
 
     private fun handle(result: HandLandmarkerResult, project: (Float, Float, FloatArray, Int) -> Unit) {
         statFrames++
-        val hand = result.landmarks().firstOrNull()
-        val world = result.worldLandmarks().firstOrNull()
-        if (hand == null || world == null) {
+        val count = result.landmarks().size.coerceAtMost(result.worldLandmarks().size)
+        if (count == 0) {
             stats(null)
-            return pinch.lost()
+            pinch.lost()
+            pinch2?.lost()
+            return
         }
-        statHands++
-        fun distance(a: Int, b: Int) = sqrt(
-            (world[a].x() - world[b].x()).let { it * it } + (world[a].y() - world[b].y()).let { it * it } +
-                (world[a].z() - world[b].z()).let { it * it },
-        )
-        val gap = distance(4, 8) / distance(0, 9).coerceAtLeast(0.01f)
+        fun processHand(index: Int, target: PinchDetector): Float {
+            val hand = result.landmarks()[index]
+            val world = result.worldLandmarks()[index]
+            fun distance(a: Int, b: Int) = sqrt(
+                (world[a].x() - world[b].x()).let { it * it } + (world[a].y() - world[b].y()).let { it * it } +
+                    (world[a].z() - world[b].z()).let { it * it },
+            )
+            val gap = distance(4, 8) / distance(0, 9).coerceAtLeast(0.01f)
+            val tips = FloatArray(10)
+            for ((i, joint) in TIPS.withIndex()) project(hand[joint].x(), hand[joint].y(), tips, i * 2)
+            var real = 0f
+            var seen = 0f
+            val a = FloatArray(2)
+            val b = FloatArray(2)
+            for ((p, q) in PALM) {
+                real += hypot(world[p].x() - world[q].x(), world[p].y() - world[q].y())
+                project(hand[p].x(), hand[p].y(), a, 0)
+                project(hand[q].x(), hand[q].y(), b, 0)
+                seen += hypot(a[0] - b[0], a[1] - b[1])
+            }
+            val w0 = FloatArray(2); project(hand[0].x(), hand[0].y(), w0, 0)
+            project(hand[5].x(), hand[5].y(), a, 0)
+            project(hand[17].x(), hand[17].y(), b, 0)
+            val ax = a[0] - w0[0]; val ay = a[1] - w0[1]; val bx = b[0] - w0[0]; val by = b[1] - w0[1]
+            val turn = (ax * by - ay * bx) / (hypot(ax, ay) * hypot(bx, by)).coerceAtLeast(1e-5f)
+            val label = result.handedness().getOrNull(index)?.firstOrNull()?.categoryName()
+            val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
+            if (index == 0) lastPalm = palm
+            target.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm)
+            return gap
+        }
         lastHand = SystemClock.uptimeMillis()
-        val tips = FloatArray(10)
-        for ((i, joint) in TIPS.withIndex()) project(hand[joint].x(), hand[joint].y(), tips, i * 2)
-        // Distance = real size / angular size; several palm edges together so it stays stable as the hand turns.
-        var real = 0f
-        var seen = 0f
-        val a = FloatArray(2)
-        val b = FloatArray(2)
-        for ((p, q) in PALM) {
-            real += hypot(world[p].x() - world[q].x(), world[p].y() - world[q].y())
-            project(hand[p].x(), hand[p].y(), a, 0)
-            project(hand[q].x(), hand[q].y(), b, 0)
-            seen += hypot(a[0] - b[0], a[1] - b[1])
+        statHands++
+        val primaryGap = processHand(0, pinch)
+        if (count >= 2 && pinch2 != null && wantTwoHands) {
+            processHand(1, pinch2)
+        } else {
+            pinch2?.lost()
         }
-        // Palm facing: winding of wrist, index and pinky knuckles (clockwise) + which hand it is.
-        // MediaPipe assumes a mirrored image; with the rear camera the right hand is reported as "Left".
-        val w0 = FloatArray(2); project(hand[0].x(), hand[0].y(), w0, 0)
-        project(hand[5].x(), hand[5].y(), a, 0)
-        project(hand[17].x(), hand[17].y(), b, 0)
-        val ax = a[0] - w0[0]; val ay = a[1] - w0[1]; val bx = b[0] - w0[0]; val by = b[1] - w0[1]
-        val turn = (ax * by - ay * bx) / (hypot(ax, ay) * hypot(bx, by)).coerceAtLeast(1e-5f)
-        val label = result.handedness().firstOrNull()?.firstOrNull()?.categoryName()
-        val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
-        lastPalm = palm
-        stats(gap)
-        pinch.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm)
+        stats(primaryGap)
     }
 
     /** Only numbers are logged, for tuning; images are never stored. */
@@ -496,12 +532,14 @@ class CameraFeed(
     }
 
     private fun create(): HandLandmarker {
+        val handsCount = if (wantTwoHands) 2 else 1
+        currentNumHands = handsCount
         fun build(delegate: Delegate) = HandLandmarker.createFromOptions(
             activity.applicationContext,
             HandLandmarker.HandLandmarkerOptions.builder()
                 .setBaseOptions(BaseOptions.builder().setModelAssetPath("hand_landmarker.task").setDelegate(delegate).build())
                 .setRunningMode(RunningMode.VIDEO)
-                .setNumHands(1)
+                .setNumHands(handsCount)
                 .setMinHandDetectionConfidence(0.4f)
                 // Confidence drops when fingers touch; don't drop the hand right away.
                 .setMinHandPresenceConfidence(0.35f)

@@ -24,10 +24,11 @@ vec2 equirect(vec3 d){ return vec2(atan(d.x, -d.z)/(2.0*PI)+0.5, asin(clamp(d.y,
 precision highp float;
 in vec2 vP; out vec4 o;
 uniform sampler2D uEnv; uniform mat4 uHead; uniform vec4 uTan; uniform float uFade; uniform int uCamera; uniform vec2 uCamTan;
-uniform mat4 uCamRel;
+uniform mat4 uCamRel; uniform float uBrightness; uniform float uYawOffset;
 $EQUIRECT
 void main(){
   vec2 t = mix(uTan.xy, uTan.zw, vP*0.5+0.5);
+  float br = max(uBrightness, 0.05);
   if(uCamera==1){
     // Plain real-world camera with time warp: the newest frame is drawn from the head pose of the moment it was
     // captured, so the room stays where it is while the camera catches up and nothing slides on its own.
@@ -38,9 +39,13 @@ void main(){
     vec2 e = smoothstep(vec2(0.0), vec2(0.035), uv)*smoothstep(vec2(0.0), vec2(0.035), 1.0-uv);
     float side = smoothstep(0.05, 0.25, -r.z);
     vec3 rgb = textureLod(uEnv, vec2(uv.x,1.0-uv.y), 0.0).rgb;
-    o = vec4(rgb*e.x*e.y*side*uFade, 1.0);
+    o = vec4(rgb*e.x*e.y*side*uFade*br, 1.0);
   } else {
     vec3 d = normalize(mat3(uHead)*vec3(t,-1.0));
+    if(abs(uYawOffset)>0.001){
+      float cs = cos(uYawOffset), sn = sin(uYawOffset);
+      d = vec3(d.x*cs - d.z*sn, d.y, d.x*sn + d.z*cs);
+    }
     vec4 c = textureLod(uEnv, equirect(d), 0.0);
     if(uCamera==2 && c.a<0.99){
       // Not looked at yet: soft fill from surrounding colors (alpha = how much is known).
@@ -48,7 +53,7 @@ void main(){
       for(float l=4.0;l<11.5;l+=1.5){ vec4 s = textureLod(uEnv, uv, l); c += (1.0-c.a)*s*min(1.0,0.35+s.a); }
       c.rgb = mix(vec3(0.16,0.165,0.18), c.rgb/max(c.a,0.004), smoothstep(0.0,0.05,c.a));
     }
-    o = vec4(c.rgb*uFade, 1.0);
+    o = vec4(c.rgb*uFade*br, 1.0);
   }
 }"""
 
@@ -117,24 +122,51 @@ precision highp float;
 in vec2 vP; out vec4 o; uniform samplerExternalOES uTex; uniform mat4 uTexM;
 void main(){ vec2 uv = (uTexM*vec4(vP*0.5+0.5,0.0,1.0)).xy; o = vec4(texture(uTex,uv).rgb,1.0); }"""
 
-    /** Scanned surfaces: dot pattern. */
+    /** Scanned surfaces: dot pattern or wireframe tint via uColor. */
     const val WALL_V = """#version 300 es
 in vec2 aPos; out vec2 vP; uniform mat4 uModel, uViewProj;
 void main(){ vP=aPos; gl_Position=uViewProj*uModel*vec4(aPos.x,0.0,aPos.y,1.0); }"""
     const val WALL_F = """#version 300 es
 precision highp float;
-in vec2 vP; out vec4 o; uniform float uAlpha;
+in vec2 vP; out vec4 o; uniform float uAlpha; uniform vec4 uColor; uniform int uWire;
 void main(){
+  if(uWire==1){
+    o = vec4(uColor.rgb, uColor.a*uAlpha);
+    return;
+  }
   float r = length(fract(vP/0.12)-0.5)*0.12; float w = fwidth(r)+0.0005;
-  o = vec4(0.75,0.88,1.0,(0.07+0.75*(1.0-smoothstep(0.007,0.007+w,r)))*uAlpha);
+  o = vec4(uColor.rgb, (0.09+0.72*(1.0-smoothstep(0.007,0.007+w,r)))*uColor.a*uAlpha);
+}"""
+
+    /** Sparse 3D feature point cloud visualizer for spatial room debugging. */
+    const val POINT_V = """#version 300 es
+in vec3 aPos; uniform mat4 uViewProj; uniform float uPointSize;
+void main(){ gl_Position=uViewProj*vec4(aPos,1.0); gl_PointSize=uPointSize; }"""
+    const val POINT_F = """#version 300 es
+precision mediump float;
+out vec4 o; uniform vec4 uColor; uniform float uAlpha;
+void main(){
+  vec2 c = gl_PointCoord - 0.5;
+  float r2 = dot(c,c);
+  if(r2>0.25) discard;
+  float a = smoothstep(0.25, 0.05, r2);
+  o = vec4(uColor.rgb, uColor.a*uAlpha*a);
 }"""
 
     const val QUAD_V = """#version 300 es
 in vec2 aPos; out vec2 vP; out vec2 vUv; out vec3 vW;
 uniform mat4 uModel, uViewProj; uniform vec2 uSize; uniform float uPad; uniform vec3 uEye;
+uniform float uCurve; uniform float uCurveW;
 void main(){
   vP = aPos*(uSize+2.0*uPad); vUv = vP/uSize+0.5;
-  vec4 w = uModel*vec4(vP,0.0,1.0); vW = w.xyz-uEye; gl_Position = uViewProj*w;
+  float zOff = 0.0;
+  if(uCurve>0.005 && uCurveW>0.001){
+    float theta = clamp(uCurve, 0.0, 1.0) * 1.04719755;
+    float radius = uCurveW / theta;
+    float ang = (vP.x / uCurveW) * theta;
+    zOff = radius * (1.0 - cos(ang));
+  }
+  vec4 w = uModel*vec4(vP.x, vP.y, zOff, 1.0); vW = w.xyz-uEye; gl_Position = uViewProj*w;
 }"""
 
     const val SOLID = 0
@@ -294,14 +326,33 @@ void main(){ vUv=aUv; gl_Position=vec4(aPos,0.0,1.0); }"""
 
     const val LENS_F = """#version 300 es
 precision highp float;
-in vec3 vUv; out vec4 o; uniform sampler2D uTex;
+in vec3 vUv; out vec4 o; uniform sampler2D uTex; uniform float uChroma; uniform int uGrid;
+vec3 sampleEye(vec2 uv, float eye){
+  vec2 c = clamp(uv,0.001,0.999);
+  vec2 t = vec2((c.x+eye)*0.5,c.y);
+  vec2 dx = dFdx(t)*0.25, dy = dFdy(t)*0.25;
+  return (texture(uTex,t+dx+dy).rgb+texture(uTex,t-dx-dy).rgb+texture(uTex,t+dx-dy).rgb+texture(uTex,t-dx+dy).rgb)*0.25;
+}
 void main(){
   vec2 uv = clamp(vUv.xy,0.001,0.999);
-  // Both eyes sit side by side in one texture; z carries which eye it is.
-  vec2 t = vec2((uv.x+vUv.z)*0.5,uv.y);
-  // 4 samples per screen pixel: the oversized render shrinks smoothly without aliasing.
-  vec2 dx = dFdx(t)*0.25, dy = dFdy(t)*0.25;
-  vec3 c = texture(uTex,t+dx+dy).rgb+texture(uTex,t-dx-dy).rgb+texture(uTex,t+dx-dy).rgb+texture(uTex,t-dx+dy).rgb;
-  o = vec4(c*0.25,1.0);
+  vec3 c;
+  if(abs(uChroma)>0.0001){
+    vec2 d = uv - 0.5;
+    float r = sampleEye(0.5 + d*(1.0+uChroma), vUv.z).r;
+    float g = sampleEye(uv, vUv.z).g;
+    float b = sampleEye(0.5 + d*(1.0-uChroma), vUv.z).b;
+    c = vec3(r, g, b);
+  } else {
+    c = sampleEye(uv, vUv.z);
+  }
+  if(uGrid==1){
+    vec2 g = abs(fract(uv*10.0 - 0.5) - 0.5) / max(fwidth(uv*10.0), vec2(0.001));
+    float line = 1.0 - min(min(g.x, g.y), 1.0);
+    vec2 mid = abs(uv - 0.5);
+    float crossHair = (mid.x<0.004 && mid.y<0.08) || (mid.y<0.004 && mid.x<0.08) ? 1.0 : 0.0;
+    c = mix(c, vec3(0.25, 0.85, 1.0), line * 0.45);
+    c = mix(c, vec3(1.0, 0.85, 0.25), crossHair * 0.9);
+  }
+  o = vec4(c, 1.0);
 }"""
 }

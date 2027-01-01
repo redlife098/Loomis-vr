@@ -8,12 +8,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 
 /** A virtual display plus its 3D window. Texture work happens on the GL thread. */
-class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellClient) : Window3D() {
+class AppWindow(
+    val app: AppEntry,
+    startWide: Boolean,
+    private val shell: ShellClient,
+    initialDpi: Int = AppWindowProfile.DEFAULT_DPI,
+) : Window3D() {
     private val texture = SurfaceTexture(tex)
     val surface = Surface(texture)
     private val frameReady = AtomicBoolean()
 
     @Volatile var displayId = -1
+    var dpi: Int = initialDpi.coerceIn(AppWindowProfile.MIN_DPI, AppWindowProfile.MAX_DPI)
     val launchedAt = SystemClock.uptimeMillis()
     override val title get() = app.label
     private var lastFlip = 0L
@@ -43,7 +49,15 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
         pixelW = w
         pixelH = h
         texture.setDefaultBufferSize(pixelW, pixelH)
-        shell.call { it.resizeDisplay(displayId, pixelW, pixelH, DPI) }
+        shell.call { it.resizeDisplay(displayId, pixelW, pixelH, dpi) }
+    }
+
+    /** Updates the virtual display's logical DPI live (160..420). */
+    fun applyDpi(newDpi: Int) {
+        val d = newDpi.coerceIn(AppWindowProfile.MIN_DPI, AppWindowProfile.MAX_DPI)
+        if (d == dpi) return
+        dpi = d
+        if (displayId >= 0) shell.call { it.resizeDisplay(displayId, pixelW, pixelH, dpi) }
     }
 
     override fun restorePixels(width: Int, height: Int) {
@@ -60,7 +74,7 @@ class AppWindow(val app: AppEntry, startWide: Boolean, private val shell: ShellC
         lastFlip = now
         pixelW = pixelH.also { pixelH = pixelW }
         texture.setDefaultBufferSize(pixelW, pixelH)
-        shell.call { it.resizeDisplay(displayId, pixelW, pixelH, DPI) }
+        shell.call { it.resizeDisplay(displayId, pixelW, pixelH, dpi) }
         return true
     }
 

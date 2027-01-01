@@ -42,6 +42,8 @@ $refDir = Join-Path ${env:ProgramFiles(x86)} "Reference Assemblies\Microsoft\Fra
 if (-not (Test-Path $refDir)) { throw "Could not find the .NET Framework 4.7.2 reference assemblies at $refDir" }
 
 # ---- 2. Locate ffmpeg and adb ----
+$resArgs = @()
+if (-not $SkipResources) {
 if ([string]::IsNullOrEmpty($Ffmpeg)) {
     $packages = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages"
     $cand = @()
@@ -74,8 +76,6 @@ foreach ($name in $sources.Keys) {
 }
 
 # ---- 3. Embed resources (gzip each tool) ----
-$resArgs = @()
-if (-not $SkipResources) {
     foreach ($name in @("ffmpeg.exe", "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll")) {
         $gzPath = Join-Path $resDir ($name + ".gz")
         $in = [System.IO.File]::OpenRead($sources[$name])

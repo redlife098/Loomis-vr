@@ -166,12 +166,176 @@ object SpatialStore {
 
     /** One line for the start screen: what spatial memory is stored on the phone right now. */
     fun summary(context: Context): String {
+        val cat = loadCatalog(context)
         val room = readMap(context)?.let { RoomMap.parse(it) } ?: return "No room saved yet. Start VR to scan your room."
         val places = parseLayout(readLayout(context)) ?: emptyList()
         val parts = ArrayList<String>()
+        val activeName = cat.active()?.name
         parts += room.walls.size.toString() + " surfaces"
         parts += String.format(Locale.US, "%,d", room.points.size) + " 3D points"
         if (places.isNotEmpty()) parts += places.size.toString() + (if (places.size == 1) " window" else " windows")
-        return "Saved on this phone: " + parts.joinToString(", ") + "."
+        val roomNote = if (cat.rooms.size > 1) " (${cat.rooms.size} rooms saved; active: ${activeName ?: RoomCatalog.DEFAULT_NAME})"
+        else if (activeName != null && activeName != RoomCatalog.DEFAULT_NAME) " ($activeName)" else ""
+        return "Saved on this phone$roomNote: " + parts.joinToString(", ") + "."
+    }
+
+    // ---------------------------------------------------------------- multi-room catalog
+
+    private const val ROOMS_DIR = "rooms"
+    private const val INDEX_FILE = "index.txt"
+
+    private fun roomsDir(context: Context) = File(context.applicationContext.filesDir, ROOMS_DIR).apply { mkdirs() }
+    private fun roomMapFile(context: Context, id: String) = File(roomsDir(context), "${RoomCatalog.sanitizeId(id)}.room.txt")
+    private fun roomLayoutFile(context: Context, id: String) = File(roomsDir(context), "${RoomCatalog.sanitizeId(id)}.layout.txt")
+
+    /**
+     * Loads the named-room catalog. If no catalog exists yet but legacy `room.txt` is present, migrates it
+     * automatically as "Default room" so existing installs keep everything seamlessly.
+     */
+    fun loadCatalog(context: Context): RoomCatalog {
+        val idxFile = File(roomsDir(context), INDEX_FILE)
+        val parsed = runCatching { if (idxFile.isFile) RoomCatalog.parse(idxFile.readText()) else null }.getOrNull()
+        val cat = parsed ?: RoomCatalog()
+        if (cat.rooms.isEmpty()) {
+            val legacy = readMap(context)?.let { RoomMap.parse(it) }
+            if (legacy != null) {
+                val layoutCount = parseLayout(readLayout(context))?.size ?: 0
+                val profile = RoomProfile(
+                    id = RoomCatalog.DEFAULT_ID,
+                    name = RoomCatalog.DEFAULT_NAME,
+                    createdAtMs = System.currentTimeMillis(),
+                    wallCount = legacy.walls.size,
+                    pointCount = legacy.points.size,
+                    windowCount = layoutCount,
+                )
+                cat.activeId = profile.id
+                cat.addOrUpdate(profile)
+                copyToSlot(context, profile.id)
+                saveCatalog(context, cat)
+            }
+        }
+        return cat
+    }
+
+    fun saveCatalog(context: Context, catalog: RoomCatalog) {
+        runCatching { File(roomsDir(context), INDEX_FILE).writeText(catalog.format()) }
+    }
+
+    /** Copies the currently active legacy `room.txt`/`layout.txt` into slot [id] and refreshes its counts. */
+    private fun copyToSlot(context: Context, id: String) {
+        val map = readMap(context)
+        val layout = readLayout(context)
+        val mf = roomMapFile(context, id)
+        val lf = roomLayoutFile(context, id)
+        runCatching {
+            if (map != null) mf.writeText(map) else mf.delete()
+            if (!layout.isNullOrEmpty()) lf.writeText(layout) else lf.delete()
+        }
+    }
+
+    /** Persists the active room's latest `room.txt` / `layout.txt` into its named slot metadata. */
+    fun syncActiveSlot(context: Context) {
+        val cat = loadCatalog(context)
+        val map = readMap(context)?.let { RoomMap.parse(it) } ?: return
+        val layoutCount = parseLayout(readLayout(context))?.size ?: 0
+        val id = cat.active()?.id ?: RoomCatalog.DEFAULT_ID
+        val existing = cat.active()
+        val profile = RoomProfile(
+            id = id,
+            name = existing?.name ?: RoomCatalog.DEFAULT_NAME,
+            createdAtMs = existing?.createdAtMs?.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            wallCount = map.walls.size,
+            pointCount = map.points.size,
+            windowCount = layoutCount,
+        )
+        cat.activeId = id
+        cat.addOrUpdate(profile)
+        copyToSlot(context, id)
+        saveCatalog(context, cat)
+    }
+
+    /** Reads the saved map text for room [id] (or null if empty/missing). */
+    fun readRoomMap(context: Context, id: String): String? =
+        runCatching { roomMapFile(context, id).takeIf { it.isFile }?.readText() }.getOrNull()
+
+    /** Reads the saved layout text for room [id] (or null if empty/missing). */
+    fun readRoomLayout(context: Context, id: String): String? =
+        runCatching { roomLayoutFile(context, id).takeIf { it.isFile }?.readText() }.getOrNull()
+
+    /**
+     * Switches the active room to [id], saving the previous active slot first and copying the selected room's
+     * files into `room.txt` / `layout.txt`. Returns the new room's map text (null if it's a fresh unscanned room).
+     */
+    fun switchRoom(context: Context, id: String): String? {
+        val cat = loadCatalog(context)
+        val target = cat.rooms.firstOrNull { it.id == id } ?: return readMap(context)
+        // Persist whatever is currently in room.txt/layout.txt into the old active room slot.
+        if (cat.activeId != target.id && cat.rooms.any { it.id == cat.activeId }) {
+            syncActiveSlot(context)
+        }
+        cat.activeId = target.id
+        saveCatalog(context, cat)
+        val map = readRoomMap(context, target.id)
+        val layout = readRoomLayout(context, target.id)
+        runCatching {
+            if (map != null) file(context, MAP_FILE).writeText(map) else file(context, MAP_FILE).delete()
+            if (!layout.isNullOrEmpty()) file(context, LAYOUT_FILE).writeText(layout) else file(context, LAYOUT_FILE).delete()
+        }
+        return map
+    }
+
+    /** Creates a new empty named room slot and makes it active. Returns the new [RoomProfile]. */
+    fun createRoom(context: Context, name: String): RoomProfile {
+        val cat = loadCatalog(context)
+        if (cat.rooms.any { it.id == cat.activeId } && readMap(context) != null) {
+            syncActiveSlot(context)
+        }
+        val id = cat.nextId(name)
+        val profile = RoomProfile(id = id, name = RoomCatalog.cleanName(name), createdAtMs = System.currentTimeMillis())
+        cat.addOrUpdate(profile)
+        cat.activeId = profile.id
+        saveCatalog(context, cat)
+        runCatching {
+            file(context, MAP_FILE).delete()
+            file(context, LAYOUT_FILE).delete()
+            roomMapFile(context, id).delete()
+            roomLayoutFile(context, id).delete()
+        }
+        return profile
+    }
+
+    fun renameRoom(context: Context, id: String, newName: String): Boolean {
+        val cat = loadCatalog(context)
+        val ok = cat.rename(id, newName)
+        if (ok) saveCatalog(context, cat)
+        return ok
+    }
+
+    fun deleteRoom(context: Context, id: String): Boolean {
+        val cat = loadCatalog(context)
+        val wasActive = cat.activeId == id
+        val removed = cat.remove(id) ?: return false
+        runCatching {
+            roomMapFile(context, removed.id).delete()
+            roomLayoutFile(context, removed.id).delete()
+        }
+        saveCatalog(context, cat)
+        if (wasActive) {
+            val next = cat.active()
+            if (next != null) {
+                val map = readRoomMap(context, next.id)
+                val layout = readRoomLayout(context, next.id)
+                runCatching {
+                    if (map != null) file(context, MAP_FILE).writeText(map) else file(context, MAP_FILE).delete()
+                    if (!layout.isNullOrEmpty()) file(context, LAYOUT_FILE).writeText(layout) else file(context, LAYOUT_FILE).delete()
+                }
+            } else {
+                runCatching {
+                    file(context, MAP_FILE).delete()
+                    file(context, LAYOUT_FILE).delete()
+                }
+            }
+        }
+        return true
     }
 }

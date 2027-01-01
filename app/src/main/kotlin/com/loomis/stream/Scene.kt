@@ -51,21 +51,50 @@ class Scene(
         fun exit()
         /** Runs [block] on the GL thread; safe to call from worker threads. */
         fun onGl(block: () -> Unit)
+        /** Live VR frame stats string for the optional Perf HUD. */
+        fun perfStats(): String = ""
+        /** Reads plain text from Android clipboard for the keyboard Snippets drawer. */
+        fun readClipboard(): String? = null
+        /** Notifies the host that gesture params changed (updates CameraFeed thresholds / numHands). */
+        fun gestureParamsChanged() {}
+        /** Lists saved named rooms from SpatialStore. */
+        fun listRooms(): RoomCatalog = RoomCatalog()
+        /** Switches active saved room by id and returns the new room map text (null if unscanned). */
+        fun switchRoom(id: String): String? = null
+        /** Creates a new empty named room slot and makes it active. */
+        fun createRoom(name: String): RoomProfile = RoomProfile(id = "room", name = name)
     }
 
     private enum class Tab { APPS, ENVIRONMENTS, SETTINGS, PC }
+    private enum class SettingsPage(val label: String) { GENERAL("General"), OPTICS("Optics"), HANDS("Hands"), WORKSPACE("Space"), ROOM("Room") }
 
     private val quad = Program(Shaders.QUAD_V, Shaders.quadF(false))
     private val quadExternal = Program(Shaders.QUAD_V, Shaders.quadF(true))
+    private val pointProgram = runCatching { Program(Shaders.POINT_V, Shaders.POINT_F) }.getOrNull()
     private val unit = Gl.buffer(floatArrayOf(-.5f, -.5f, .5f, -.5f, -.5f, .5f, .5f, .5f))
-    val environment = Environment(::drawUnit, context.applicationContext.assets)
+    private val curvedQuad = Gl.buffer(WindowCurveMath.segmentedQuad(CURVE_COLS, 1))
+    val environment = Environment(::drawUnit, context.applicationContext.assets).also {
+        it.setCustomMedia(context, prefs.customEnvUri, prefs.customEnvIsVideo)
+        it.brightness = prefs.envBrightness / 100f
+        it.yawOffsetRad = rad(prefs.envYawOffset.toFloat())
+    }
     private val text = TextPainter(context)
-    /** Floating keyboard (visionOS style) that types into the focused app window. */
-    private val kb = Keyboard(text, ::sendKeyToApp, ::keyClick, ::toast)
+    /** Floating keyboard (visionOS style) that types into the focused app window or interactive PC screen. */
+    private val kb = Keyboard(
+        text,
+        ::sendKeyToApp,
+        ::keyClick,
+        ::toast,
+        readClipboard = { host.readClipboard() },
+        onTrackpadMove = ::handleTrackpadMove,
+        onTrackpadClick = ::handleTrackpadClick,
+        onTrackpadScroll = ::handleTrackpadScroll,
+    )
 
     private val home = Panel(dist = 2f).apply { pop = true }
     private val tabs = Panel(yaw = 29f, dist = 2f).apply { pop = true }
     private val status = Panel(pitch = STATUS_PITCH, dist = 2f).apply { pop = true }
+    private val hud = Panel(yaw = -24f, pitch = 24f, dist = 1.9f).apply { pop = true }
     private val toast = Panel(pitch = -21f, dist = 1.5f).apply { pop = true }
     private val scan = Panel(pitch = -11f, dist = 1.6f).apply { pop = true }
     /** Small menu that opens above the hand when the palm faces the user. */
@@ -73,7 +102,7 @@ class Scene(
     /** Distance of the home view (app library) from the eyes, in meters. */
     private val HOME_DIST = 1.8f
     /** Reused per-frame arrays and lists: the frame loop should not allocate. */
-    private val framePanels = arrayOf(home, tabs, status, toast, scan, wrist)
+    private val framePanels = arrayOf(home, tabs, status, hud, toast, scan, wrist)
     private val homeUi = arrayOf(home, tabs, status)
     private val drawPrograms = arrayOf(quad, quadExternal)
     private val panelList = ArrayList<Panel>()
@@ -124,6 +153,25 @@ class Scene(
     private var toastUntil = 0L
     private var apps: List<AppEntry> = emptyList()
     private var tab = Tab.APPS
+    private var settingsPage = SettingsPage.GENERAL
+    private var customizeWin: Window3D? = null
+    private var hudAt = 0L
+    private var customThumbTex = 0
+    private var customThumbUri = ""
+    private val appProfiles = WorkspaceStore.parseProfiles(prefs.appProfilesRaw)
+    private val workspacePresets = WorkspaceStore.parsePresets(prefs.workspacePresetsRaw)
+    private var gestureParams = prefs.gestureParams()
+    private val inertia = InertiaScroller()
+    private var inertiaWin: Window3D? = null
+    private var inertiaU = 0.5f
+    private var inertiaV = 0.5f
+    private val inertiaStep = FloatArray(2)
+    private val twoHand = TwoHandTransform()
+    private var hand2Seen = false
+    private var hand2Pressed = false
+    private val hand2Tips = FloatArray(10)
+    private val hand2Now = FloatArray(2)
+    private var dragSampleAt = 0L
     private var page = 0
     private var pageAnim = 0f
     private var pageV = 0f
@@ -220,12 +268,83 @@ class Scene(
 
     init {
         for (i in thumbnails.indices) if (Environment.isValid(i) && i != Environment.CAMERA) thumbnails[i] = environment.thumbnail(i)
+        applyKeyboardPrefs()
+        fingerTap.configure(gestureParams.tapFire, gestureParams.tapRelease, gestureParams.tapArm)
         environment.select(prefs.environment)
         PcStreamProtocol.parseAddress(prefs.pcAddress)?.let { (h, p) -> pcHost = h; pcPort = p }
         buildTabs()
         buildHome()
         savedLayout = SpatialStore.parseLayout(host.loadLayout()) ?: emptyList()
         if (prefs.pcAuto) openPc()
+    }
+
+    private fun applyKeyboardPrefs() {
+        kb.theme = KeyboardTheme.fromIndex(prefs.kbTheme)
+        kb.layoutMode = KeyboardLayoutMode.fromIndex(prefs.kbLayout)
+        kb.userScale = prefs.kbScalePct / 100f
+        kb.snippets = KeyboardSnippets.parse(prefs.kbSnippetsRaw)
+    }
+
+    private fun syncGesturePrefs() {
+        gestureParams = prefs.gestureParams()
+        fingerTap.configure(gestureParams.tapFire, gestureParams.tapRelease, gestureParams.tapArm)
+        host.gestureParamsChanged()
+    }
+
+    private fun handleTrackpadMove(dx: Float, dy: Float) {
+        val pc = focused as? PcWindow
+        if (pc != null && pc.interactive && !homeVisible) {
+            pc.sendRelativeMove(dx, dy)
+            return
+        }
+        val app = focused as? AppWindow ?: return
+        if (homeVisible) return
+        if (abs(dx) >= abs(dy) && abs(dx) > 0.03f) {
+            val code = if (dx > 0f) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
+            sendKeyToApp(code, 0)
+        } else if (abs(dy) > 0.03f) {
+            val code = if (dy > 0f) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
+            sendKeyToApp(code, 0)
+        }
+    }
+
+    private fun handleTrackpadClick(right: Boolean) {
+        val pc = focused as? PcWindow
+        if (pc != null && pc.interactive && !homeVisible) {
+            val btn = if (right) PcStreamProtocol.BUTTON_RIGHT else PcStreamProtocol.BUTTON_LEFT
+            pc.sendMouseButton(btn, true)
+            pc.sendMouseButton(btn, false)
+            return
+        }
+        if (!right) sendKeyToApp(KeyEvent.KEYCODE_ENTER, 0)
+    }
+
+    private fun handleTrackpadScroll(dx: Float, dy: Float) {
+        val pc = focused as? PcWindow
+        if (pc != null && pc.interactive && !homeVisible) {
+            pc.scroll(0.5f, 0.5f, dx, dy)
+            return
+        }
+        val app = focused as? AppWindow ?: return
+        if (!homeVisible) app.scroll(0.5f, 0.5f, dx, dy)
+    }
+
+    fun refreshCustomEnv(context: android.content.Context) {
+        environment.setCustomMedia(context, prefs.customEnvUri, prefs.customEnvIsVideo)
+        customThumbUri = ""
+        if (customThumbTex != 0) {
+            Gl.delete(customThumbTex)
+            customThumbTex = 0
+        }
+        if (tab == Tab.ENVIRONMENTS && homeVisible) buildHome()
+    }
+
+    private fun saveProfiles() {
+        prefs.appProfilesRaw = WorkspaceStore.formatProfiles(appProfiles)
+    }
+
+    private fun savePresets() {
+        prefs.workspacePresetsRaw = WorkspaceStore.formatPresets(workspacePresets)
     }
 
     // ---------------------------------------------------------------- UI construction
@@ -359,17 +478,29 @@ class Scene(
     }
 
     private fun buildEnvironments() {
-        // 3 columns: the photo panoramas, the 360° videos, then the real world camera. The rows are centred
-        // on the same spot the taller grid used (-0.33), so the tab looks steady; the real world stays last.
+        // 3 columns: photo panoramas, 360° videos, optional custom 360° media, then real world camera.
+        val hasCustom = prefs.customEnvUri.isNotEmpty()
+        val customKind = if (prefs.customEnvIsVideo) Environment.CUSTOM_VIDEO else Environment.CUSTOM_PHOTO
+        if (hasCustom && customThumbUri != prefs.customEnvUri) {
+            if (customThumbTex != 0) Gl.delete(customThumbTex)
+            customThumbTex = environment.thumbnail(customKind)
+            customThumbUri = prefs.customEnvUri
+        }
         val entries = Environment.PHOTO_NAMES.mapIndexed { i, name -> (Environment.PHOTO_BASE + i) to name } +
             Environment.VIDEO_NAMES.mapIndexed { i, name -> (Environment.VIDEO_BASE + i) to name } +
+            (if (hasCustom) listOf(customKind to prefs.customEnvName.take(16)) else emptyList()) +
             (Environment.CAMERA to "Real world")
         val rows = (entries.size + 2) / 3
         val top = -0.33f + (rows - 1) * 0.285f / 2f
         entries.forEachIndexed { i, (kind, name) ->
             val x = ((i % 3) - 1) * 0.46f
             val y = top - (i / 3) * 0.285f
-            val card = if (kind != Environment.CAMERA) Element(x, y, 0.42f, 0.2625f, Shaders.IMAGE).apply { tex = thumbnails[kind] }
+            val thumb = when {
+                kind == Environment.CAMERA -> 0
+                kind == Environment.CUSTOM_PHOTO || kind == Environment.CUSTOM_VIDEO -> customThumbTex
+                else -> thumbnails.getOrElse(kind) { 0 }
+            }
+            val card = if (kind != Environment.CAMERA && thumb != 0) Element(x, y, 0.42f, 0.2625f, Shaders.IMAGE).apply { tex = thumb }
             else Element(x, y, 0.42f, 0.2625f, Shaders.GLASS).apply { color = floatArrayOf(0f, 0f, 0f, 0f) }
             card.radius = 0.045f
             card.lift = 0.05f
@@ -386,138 +517,415 @@ class Scene(
     }
 
     private fun buildSettings() {
-        val rows = 12
-        val rowH = 0.118f
-        val w = 1.36f
-        home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        val w = 1.44f
+        val barY = 0.56f
+        val pages = SettingsPage.entries
+        val chipW = (w - 0.12f) / pages.size
+        // Segmented sub-tab bar at the top of Settings keeps every section clean and readable.
+        home.add(Element(0f, barY, w, 0.11f, Shaders.GLASS).apply { radius = 0.055f; color = floatArrayOf(0f, 0f, 0f, 0.1f) })
+        pages.forEachIndexed { idx, sp ->
+            val cx = (idx - (pages.size - 1) / 2f) * chipW
+            val sel = sp == settingsPage
+            home.add(Element(cx, barY, chipW - 0.016f, 0.084f, Shaders.SOLID).apply {
+                radius = 0.042f
+                color = floatArrayOf(1f, 1f, 1f, if (sel) 0.28f else 0f)
+                onClick = { settingsPage = sp; buildHome() }
+            })
+            label(home, sp.label, cx, barY, 0.036f, if (sel) 700 else 550, 12f).z = 0.006f
+        }
+
+        val rows = 9
+        val rowH = 0.110f
+        val cardH = rows * rowH + 0.08f
+        val cardY = -0.05f
+        home.add(Element(0f, cardY, w, cardH, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         var index = 0
-        fun rowY() = ((rows - 1) / 2f - index++) * rowH
+        fun rowY() = cardY + ((rows - 1) / 2f - index++) * rowH
         fun changed() {
             host.settingsChanged()
             buildHome()
         }
         fun toggle(title: String, value: Boolean, set: (Boolean) -> Unit) {
             val y = rowY()
-            label(home, title, -w / 2 + 0.09f, y, 0.047f, align = -1f).z = 0.005f
+            label(home, title, -w / 2 + 0.085f, y, 0.042f, align = -1f, maxEm = 24f).z = 0.005f
             val onColor = floatArrayOf(0.2f, 0.78f, 0.35f, 1f)
             val offColor = floatArrayOf(1f, 1f, 1f, 0.18f)
-            home.add(Element(w / 2 - 0.15f, y, 0.15f, 0.085f, Shaders.SOLID).apply {
-                radius = 0.0425f
-                // The track colour eases between grey and green and the knob slides across (see Panel.update).
+            home.add(Element(w / 2 - 0.145f, y, 0.145f, 0.078f, Shaders.SOLID).apply {
+                radius = 0.039f
                 color = (if (value) onColor else offColor).copyOf()
                 colorTo = if (value) onColor else offColor
                 hitPad = 0.02f
                 onClick = { set(!value); changed() }
             })
-            val knobX = w / 2 - 0.15f + if (value) 0.0325f else -0.0325f
-            home.add(Element(knobX, y, 0.07f, 0.07f, Shaders.SOLID).apply {
-                radius = 0.035f; z = 0.01f
+            val knobX = w / 2 - 0.145f + if (value) 0.030f else -0.030f
+            home.add(Element(knobX, y, 0.064f, 0.064f, Shaders.SOLID).apply {
+                radius = 0.032f; z = 0.01f
                 xTarget = knobX; xNow = knobX
             })
         }
         fun stepper(title: String, value: String, change: (Int) -> Unit) {
             val y = rowY()
-            label(home, title, -w / 2 + 0.09f, y, 0.047f, align = -1f).z = 0.005f
-            for ((glyph, x, d) in listOf(Triple(Glyph.MINUS, w / 2 - 0.40f, -1), Triple(Glyph.PLUS, w / 2 - 0.12f, 1))) {
-                home.add(Element(x, y, 0.1f, 0.1f, Shaders.SOLID).apply {
-                    radius = 0.05f
+            label(home, title, -w / 2 + 0.085f, y, 0.042f, align = -1f, maxEm = 20f).z = 0.005f
+            for ((glyph, x, d) in listOf(Triple(Glyph.MINUS, w / 2 - 0.43f, -1), Triple(Glyph.PLUS, w / 2 - 0.11f, 1))) {
+                home.add(Element(x, y, 0.092f, 0.092f, Shaders.SOLID).apply {
+                    radius = 0.046f
                     color = floatArrayOf(1f, 1f, 1f, 0.14f)
                     hitPad = 0.012f
                     onClick = { change(d); changed() }
                 })
-                home.add(Element(x, y, 0.05f, 0.05f, Shaders.IMAGE).apply { tex = text.glyph(glyph).id; z = 0.008f })
+                home.add(Element(x, y, 0.046f, 0.046f, Shaders.IMAGE).apply { tex = text.glyph(glyph).id; z = 0.008f })
             }
-            label(home, value, w / 2 - 0.26f, y, 0.042f, 600).z = 0.005f
+            label(home, value, w / 2 - 0.27f, y, 0.038f, 600, 12f).z = 0.005f
         }
-        toggle("Gaze to select", prefs.dwell) { prefs.dwell = it }
-        toggle("Hand tracking (pinch)", prefs.hands) { prefs.hands = it }
-        toggle("Pointer follows my hand", prefs.handPointer) { prefs.handPointer = it }
-        toggle("VR headset view", prefs.stereo) { prefs.stereo = it }
-        toggle("Wrist menu (turn your palm toward you)", prefs.wristMenu) { prefs.wristMenu = it }
-        toggle("Record demo video (flat, 1080p)", prefs.demo) { prefs.demo = it }
-        toggle("Keyboard click sounds", prefs.keySound) { prefs.keySound = it }
-        stepper("Volume", host.volume(0)) { host.volume(it) }
-        stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
-        stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
-        stepper("Lens correction", "${prefs.distortion}%") { prefs.distortion += it * 10 }
-        val y = rowY()
-        home.add(Element(if (room.active) -0.3f else 0f, y, 0.5f, 0.1f, Shaders.SOLID).apply {
-            radius = 0.05f
-            color = floatArrayOf(1f, 1f, 1f, 0.16f)
-            onClick = { host.recenter() }
-        })
-        label(home, "Recenter", if (room.active) -0.3f else 0f, y, 0.045f, 600).z = 0.008f
-        if (room.active) {
-            // A saved room that isn't locked yet can be looked for again without scanning a new one.
-            val find = room.hasSavedMap && !room.worldLocked
-            home.add(Element(0.3f, y, 0.52f, 0.1f, Shaders.SOLID).apply {
-                radius = 0.05f
-                color = floatArrayOf(1f, 1f, 1f, 0.16f)
-                onClick = { if (find) startLocate() else host.rescan() }
-            })
-            label(home, if (find) "Find room" else "Rescan room", 0.3f, y, 0.042f, 600).z = 0.008f
+        fun actionRow(items: List<Pair<String, () -> Unit>>) {
+            val y = rowY()
+            val gap = 0.03f
+            val bw = (w - 0.16f - gap * (items.size - 1)) / items.size
+            items.forEachIndexed { i, (caption, act) ->
+                val bx = -w / 2 + 0.08f + bw / 2 + i * (bw + gap)
+                home.add(Element(bx, y, bw, 0.086f, Shaders.SOLID).apply {
+                    radius = 0.043f
+                    color = floatArrayOf(1f, 1f, 1f, 0.16f)
+                    hitPad = 0.01f
+                    onClick = act
+                })
+                label(home, caption, bx, y, 0.036f, 600, 20f).z = 0.008f
+            }
         }
+
+        when (settingsPage) {
+            SettingsPage.GENERAL -> {
+                toggle("Gaze to select", prefs.dwell) { prefs.dwell = it }
+                toggle("Hand tracking (pinch)", prefs.hands) { prefs.hands = it }
+                toggle("Pointer follows my hand", prefs.handPointer) { prefs.handPointer = it }
+                toggle("VR headset view (stereo)", prefs.stereo) { prefs.stereo = it }
+                toggle("Wrist menu (palm up)", prefs.wristMenu) { prefs.wristMenu = it }
+                toggle("Record demo video (1080p)", prefs.demo) { prefs.demo = it }
+                toggle("Keyboard click sounds", prefs.keySound) { prefs.keySound = it }
+                stepper("Volume", host.volume(0)) { host.volume(it) }
+                actionRow(listOf("Recenter" to { host.recenter() }, "Gather windows" to { gather() }))
+            }
+            SettingsPage.OPTICS -> {
+                stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
+                stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
+                stepper("Lens correction", "${prefs.distortion}%") { prefs.distortion += it * 10 }
+                stepper("Render quality", "${prefs.renderScale}%") { prefs.renderScale += it * 10 }
+                stepper("Chromatic fix", "${prefs.chroma}") { prefs.chroma += it * 2 }
+                stepper("Env brightness", "${prefs.envBrightness}%") {
+                    prefs.envBrightness += it * 10
+                    environment.brightness = prefs.envBrightness / 100f
+                }
+                stepper("Env horizon yaw", "${prefs.envYawOffset}°") {
+                    prefs.envYawOffset = ((prefs.envYawOffset + it * 15 + 540) % 360) - 180
+                    environment.yawOffsetRad = rad(prefs.envYawOffset.toFloat())
+                }
+                toggle("Perf & thermal HUD", prefs.perfHud) { prefs.perfHud = it }
+                actionRow(listOf(
+                    (if (prefs.lensGrid) "Hide test grid" else "Show test grid") to { prefs.lensGrid = !prefs.lensGrid; changed() },
+                    "Reset optics" to { prefs.resetOptics(); environment.brightness = 1f; environment.yawOffsetRad = 0f; changed() },
+                ))
+            }
+            SettingsPage.HANDS -> {
+                stepper("Pinch close", "${prefs.pinchClosePct}%") { prefs.pinchClosePct += it * 2; syncGesturePrefs() }
+                stepper("Pinch open", "${prefs.pinchOpenPct}%") { prefs.pinchOpenPct += it * 2; syncGesturePrefs() }
+                stepper("Tap depth", "${prefs.tapFireMm} mm") { prefs.tapFireMm += it * 3; syncGesturePrefs() }
+                stepper("Gaze dwell", String.format(Locale.US, "%.1fs", prefs.dwellMs / 1000f)) { prefs.dwellMs += it * 100; syncGesturePrefs() }
+                stepper("Hand speed", "${prefs.handSensitivityPct}%") { prefs.handSensitivityPct += it * 10; syncGesturePrefs() }
+                toggle("Inertia scrolling", prefs.inertiaScroll) { prefs.inertiaScroll = it; syncGesturePrefs() }
+                toggle("Two-hand resize & rotate", prefs.twoHandResize) { prefs.twoHandResize = it; syncGesturePrefs() }
+                toggle("Air-drag anywhere", prefs.airDrag) { prefs.airDrag = it; syncGesturePrefs() }
+                actionRow(listOf("Reset hand tuning" to { prefs.resetGestures(); syncGesturePrefs(); changed() }))
+            }
+            SettingsPage.WORKSPACE -> {
+                stepper("Default curve", "${prefs.defaultCurvePct}%") { prefs.defaultCurvePct += it * 15 }
+                stepper("Default opacity", "${prefs.defaultOpacityPct}%") { prefs.defaultOpacityPct += it * 10 }
+                stepper("Default app DPI", "${prefs.defaultDpi}") { prefs.defaultDpi += it * 20 }
+                val themes = KeyboardTheme.entries
+                stepper("Keyboard theme", themes[prefs.kbTheme.coerceIn(0, themes.lastIndex)].label) {
+                    prefs.kbTheme = (prefs.kbTheme + it + themes.size) % themes.size
+                    applyKeyboardPrefs()
+                }
+                val layouts = KeyboardLayoutMode.entries
+                stepper("Keyboard layout", layouts[prefs.kbLayout.coerceIn(0, layouts.lastIndex)].label) {
+                    prefs.kbLayout = (prefs.kbLayout + it + layouts.size) % layouts.size
+                    applyKeyboardPrefs()
+                }
+                stepper("Keyboard scale", "${prefs.kbScalePct}%") {
+                    prefs.kbScalePct += it * 5
+                    applyKeyboardPrefs()
+                }
+                actionRow(SnapFormation.entries.map { f -> f.label to { applyFormation(f) } })
+                actionRow(listOf(
+                    "Save preset" to { saveCurrentPreset() },
+                    "Apply curve all" to {
+                        val c = prefs.defaultCurvePct / 100f
+                        val op = prefs.defaultOpacityPct / 100f
+                        windows.forEach { it.curve = c; it.opacity = op; buildWindow(it) }
+                        toast("Applied curve & opacity to open windows")
+                    },
+                ))
+                val presetActions = workspacePresets.take(3).map { p ->
+                    p.name to { loadPreset(p) }
+                }.ifEmpty { listOf("No saved presets yet" to { toast("Open windows and tap Save preset") }) }
+                actionRow(presetActions)
+            }
+            SettingsPage.ROOM -> {
+                val modes = RoomVisualizerMode.entries
+                val curMode = RoomVisualizerMode.fromIndex(prefs.roomVisualizer)
+                stepper("Visualizer", curMode.label) {
+                    prefs.roomVisualizer = (prefs.roomVisualizer + it + modes.size) % modes.size
+                }
+                val cat = host.listRooms()
+                val activeName = cat.active()?.name ?: RoomCatalog.DEFAULT_NAME
+                val yInfo = rowY()
+                label(home, "Active room: $activeName (${cat.rooms.size} saved)", 0f, yInfo, 0.039f, 600, 34f).z = 0.005f
+                val listed = cat.rooms.take(4)
+                if (listed.isNotEmpty()) {
+                    listed.forEach { rp ->
+                        val active = rp.id == cat.activeId
+                        actionRow(listOf(
+                            "${if (active) "● " else ""}${rp.name} (${rp.wallCount}p)" to { switchToRoom(rp) },
+                        ))
+                    }
+                } else {
+                    val yNone = rowY()
+                    label(home, "Scan a room first to save named spaces", 0f, yNone, 0.035f, 500, 34f, alpha = 0.78f).z = 0.005f
+                }
+                val find = room.active && room.hasSavedMap && !room.worldLocked
+                actionRow(buildList {
+                    if (room.active) add((if (find) "Find room" else "Rescan room") to { if (find) startLocate() else host.rescan() })
+                    add("+ New room" to { createAndScanRoom() })
+                })
+            }
+        }
+    }
+
+    private fun applyFormation(formation: SnapFormation) {
+        exitCinema(false)
+        if (windows.isEmpty()) {
+            toast("Open at least one window first")
+            return
+        }
+        val yaw = headYaw()
+        val slots = WorkspaceLayoutMath.slots(formation, windows.size, 2.0f)
+        windows.forEachIndexed { idx, w ->
+            val slot = slots.getOrElse(idx) { return@forEachIndexed }
+            w.pinned = true
+            place(w, yaw + slot.yawOffset, slot.pitch, slot.distance, snap = false)
+            w.size = (w.size * slot.sizeScale).coerceIn(AppWindowProfile.MIN_SIZE, AppWindowProfile.MAX_SIZE)
+            buildWindow(w)
+        }
+        markLayout()
+        setHome(false)
+        toast("Arranged: ${formation.label}")
+    }
+
+    private fun saveCurrentPreset() {
+        if (windows.isEmpty()) {
+            toast("Open windows first to save a preset")
+            return
+        }
+        val centerYaw = headYaw()
+        val items = windows.filter { !it.closed }.map { w ->
+            PresetWindow(
+                kind = if (w is PcWindow) PlacedWindow.PC else PlacedWindow.APP,
+                component = (w as? AppWindow)?.app?.component ?: "",
+                yawOffset = angle(w.panel.targetYaw - centerYaw),
+                pitch = w.panel.targetPitch,
+                distance = w.distance,
+                size = w.size,
+                pixelW = w.pixelW,
+                pixelH = w.pixelH,
+                dpi = (w as? AppWindow)?.dpi ?: AppWindowProfile.DEFAULT_DPI,
+                opacity = w.opacity,
+                curve = w.curve,
+            )
+        }
+        val idx = (workspacePresets.size % WorkspaceStore.MAX_PRESETS) + 1
+        val id = "preset_$idx"
+        val name = "Preset $idx (${items.size})"
+        workspacePresets.removeAll { it.id == id }
+        workspacePresets.add(WorkspacePreset(id, name, items))
+        while (workspacePresets.size > WorkspaceStore.MAX_PRESETS) workspacePresets.removeAt(0)
+        savePresets()
+        toast("Saved $name")
+        buildHome()
+    }
+
+    private fun loadPreset(preset: WorkspacePreset) {
+        if (preset.windows.isEmpty()) return
+        closeAll()
+        val centerYaw = headYaw()
+        var opened = 0
+        for (pw in preset.windows) {
+            if (windows.size >= MAX_WINDOWS) break
+            if (pw.kind == PlacedWindow.PC) {
+                val w = createPcWindow() ?: continue
+                w.size = pw.size; w.opacity = pw.opacity; w.curve = pw.curve
+                windows.add(w)
+                w.setActive(true)
+                place(w, centerYaw + pw.yawOffset, pw.pitch, pw.distance, snap = false)
+                w.pinned = true
+                buildWindow(w)
+                opened++
+            } else {
+                val app = apps.firstOrNull { it.component == pw.component } ?: continue
+                if (shell.service == null) continue
+                val w = AppWindow(app, pw.pixelW >= pw.pixelH, shell, pw.dpi)
+                w.restorePixels(pw.pixelW, pw.pixelH)
+                w.size = pw.size; w.opacity = pw.opacity; w.curve = pw.curve
+                windows.add(w)
+                place(w, centerYaw + pw.yawOffset, pw.pitch, pw.distance, snap = false)
+                w.pinned = true
+                buildWindow(w)
+                host.openWindow(w)
+                opened++
+            }
+        }
+        if (opened > 0) {
+            focused = windows.lastOrNull()
+            setHome(false)
+            toast("Loaded ${preset.name}")
+        } else toast("Couldn't open preset apps (check Shizuku / PC address)")
+    }
+
+    private fun switchToRoom(profile: RoomProfile) {
+        val mapText = host.switchRoom(profile.id)
+        room.switchToSavedMap(mapText)
+        savedLayout = SpatialStore.parseLayout(host.loadLayout()) ?: emptyList()
+        layoutApplied = false
+        restoreStarted = false
+        restorePending.clear()
+        if (mapText != null && room.active) startLocate()
+        else if (room.active) startScan()
+        toast("Switched to ${profile.name}")
+        buildHome()
+    }
+
+    private fun createAndScanRoom() {
+        val count = host.listRooms().rooms.size + 1
+        val rp = host.createRoom("Room $count")
+        room.switchToSavedMap(null)
+        forgetSavedLayout()
+        if (room.active) startScan()
+        toast("Created ${rp.name}")
+        buildHome()
     }
 
     // ---------------------------------------------------------------- PC screen
 
     private fun buildPc() {
-        val w = 1.36f
-        home.add(Element(0f, 0f, w, 0.9f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
-        label(home, "PC screen", 0f, 0.32f, 0.058f, 700).z = 0.005f
+        val w = 1.44f
+        home.add(Element(0f, 0f, w, 1.18f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
+        label(home, "PC screen", 0f, 0.46f, 0.056f, 700).z = 0.005f
         val pcPlace = when {
             pcHost.isEmpty() -> "No PC address set yet"
             PcStreamProtocol.isUsb(pcHost) -> "PC over USB cable"
             else -> "PC at $pcHost:$pcPort"
         }
-        label(home, pcPlace, 0f, 0.215f, 0.04f, 550, 29f, alpha = 0.9f).z = 0.005f
+        label(home, pcPlace, 0f, 0.365f, 0.036f, 550, 32f, alpha = 0.9f).z = 0.005f
         val pc = pcWindow?.takeIf { !it.closed }
         if (pc == null) {
-            label(home, if (pcHost.isEmpty()) "Set your PC's address on the start screen" else "Not open", 0f, 0.105f, 0.037f, 500, 33f, alpha = 0.85f).z = 0.005f
-            home.add(Element(0f, -0.02f, 0.56f, 0.115f, Shaders.SOLID).apply {
-                radius = 0.0575f
+            label(home, if (pcHost.isEmpty()) "Set your PC's address on the start screen" else "Not open", 0f, 0.27f, 0.034f, 500, 35f, alpha = 0.85f).z = 0.005f
+            home.add(Element(0f, 0.145f, 0.56f, 0.108f, Shaders.SOLID).apply {
+                radius = 0.054f
                 color = floatArrayOf(1f, 1f, 1f, 0.2f)
                 hitPad = 0.015f
                 onClick = { openPc() }
             })
-            label(home, "Open PC screen", 0f, -0.02f, 0.045f, 650, 24f).z = 0.008f
+            label(home, "Open PC screen", 0f, 0.145f, 0.042f, 650, 24f).z = 0.008f
         } else {
-            val state = if (pc.streaming && pc.videoWidth > 0) "${pc.status}  ·  ${pc.videoWidth}×${pc.videoHeight}" else pc.status
-            label(home, state, 0f, 0.105f, 0.037f, 500, 35f, alpha = 0.9f).z = 0.005f
+            val stats = if (pc.streaming && pc.statsFps > 0) "  ·  ${pc.statsFps} fps  ·  ${pc.statsDecodeMs} ms" else ""
+            val state = if (pc.streaming && pc.videoWidth > 0) "${pc.status} · ${pc.videoWidth}×${pc.videoHeight}$stats" else pc.status
+            label(home, state, 0f, 0.27f, 0.032f, 500, 42f, alpha = 0.9f).z = 0.005f
             val actions = listOf(
-                Triple(-0.165f, "Reconnect") { pc.reconnect() },
-                Triple(0.165f, "Close window") { close(pc) },
+                Triple(-0.34f, "Reconnect") { pc.reconnect() },
+                Triple(0f, "Keyframe") { pc.requestKeyframe(); toast("Keyframe requested") },
+                Triple(0.34f, "Close") { close(pc) },
             )
             for ((x, caption, action) in actions) {
-                home.add(Element(x, -0.02f, 0.31f, 0.115f, Shaders.SOLID).apply {
-                    radius = 0.0575f
+                home.add(Element(x, 0.145f, 0.30f, 0.102f, Shaders.SOLID).apply {
+                    radius = 0.051f
                     color = floatArrayOf(1f, 1f, 1f, 0.18f)
                     hitPad = 0.012f
                     onClick = action
                 })
-                label(home, caption, x, -0.02f, 0.04f, 600, 21f).z = 0.008f
+                label(home, caption, x, 0.145f, 0.036f, 600, 18f).z = 0.008f
             }
         }
-        val pcHint = if (PcStreamProtocol.isUsb(pcHost)) "Run start-pc-stream-usb.bat on your PC first; keep the USB cable connected."
-        else "Start the stream on your PC first; both on the same Wi-Fi."
-        label(home, pcHint, 0f, -0.17f, 0.032f, 500, 40f, alpha = 0.75f).z = 0.005f
-        val y = -0.3f
+        // Monitor switcher row
+        val monY = 0.0f
+        label(home, "Monitor", -w / 2 + 0.09f, monY, 0.038f, align = -1f).z = 0.005f
+        val monButtons = listOf(0 to "M1", 1 to "M2", 2 to "M3", PcStreamProtocol.MONITOR_NEXT to "Next")
+        monButtons.forEachIndexed { idx, (mIdx, mLabel) ->
+            val mx = -0.10f + idx * 0.22f
+            val sel = prefs.pcMonitor == mIdx
+            home.add(Element(mx, monY, 0.19f, 0.082f, Shaders.SOLID).apply {
+                radius = 0.041f
+                color = floatArrayOf(1f, 1f, 1f, if (sel) 0.28f else 0.14f)
+                onClick = {
+                    if (mIdx != PcStreamProtocol.MONITOR_NEXT) prefs.pcMonitor = mIdx
+                    pc?.switchMonitor(mIdx)
+                    toast(if (mIdx == PcStreamProtocol.MONITOR_NEXT) "Switching to next monitor" else "Switching to monitor ${mIdx + 1}")
+                    buildHome()
+                }
+            })
+            label(home, mLabel, mx, monY, 0.034f, 600).z = 0.008f
+        }
+        // Stream quality presets row
+        val qY = -0.135f
+        label(home, "Quality", -w / 2 + 0.09f, qY, 0.038f, align = -1f).z = 0.005f
+        PcStreamProtocol.QUALITY_PRESETS.forEachIndexed { idx, preset ->
+            val qx = -0.13f + idx * 0.255f
+            val sel = prefs.pcQuality == idx
+            home.add(Element(qx, qY, 0.23f, 0.082f, Shaders.SOLID).apply {
+                radius = 0.041f
+                color = floatArrayOf(1f, 1f, 1f, if (sel) 0.28f else 0.14f)
+                onClick = {
+                    prefs.pcQuality = idx
+                    pc?.applyQuality(preset)
+                    toast("PC quality: ${preset.label}")
+                    buildHome()
+                }
+            })
+            label(home, preset.label, qx, qY, 0.031f, 600, 12f).z = 0.008f
+        }
+        // Control PC from VR toggle
+        val ctrlY = -0.275f
+        val ctrl = prefs.pcInteractive
+        label(home, "Control PC from VR (mouse & keys)", -w / 2 + 0.09f, ctrlY, 0.038f, align = -1f).z = 0.005f
+        val swOn = floatArrayOf(0.2f, 0.78f, 0.35f, 1f)
+        val swOff = floatArrayOf(1f, 1f, 1f, 0.18f)
+        home.add(Element(w / 2 - 0.15f, ctrlY, 0.145f, 0.078f, Shaders.SOLID).apply {
+            radius = 0.039f
+            color = (if (ctrl) swOn else swOff).copyOf()
+            colorTo = if (ctrl) swOn else swOff
+            hitPad = 0.02f
+            onClick = {
+                prefs.pcInteractive = !ctrl
+                pcWindow?.takeIf { !it.closed }?.let { it.interactive = prefs.pcInteractive; it.reconnect() }
+                host.settingsChanged()
+                buildHome()
+            }
+        })
+        val ctrlKnob = w / 2 - 0.15f + if (ctrl) 0.030f else -0.030f
+        home.add(Element(ctrlKnob, ctrlY, 0.064f, 0.064f, Shaders.SOLID).apply {
+            radius = 0.032f; z = 0.01f; xTarget = ctrlKnob; xNow = ctrlKnob
+        })
+        // Auto-open toggle
+        val y = -0.415f
         val auto = prefs.pcAuto
-        label(home, "Open PC screen when VR starts", -w / 2 + 0.09f, y, 0.042f, align = -1f).z = 0.005f
-        val autoOn = floatArrayOf(0.2f, 0.78f, 0.35f, 1f)
-        val autoOff = floatArrayOf(1f, 1f, 1f, 0.18f)
-        home.add(Element(w / 2 - 0.15f, y, 0.15f, 0.085f, Shaders.SOLID).apply {
-            radius = 0.0425f
-            // Same animated switch as in Settings: the colour eases and the knob slides across.
-            color = (if (auto) autoOn else autoOff).copyOf()
-            colorTo = if (auto) autoOn else autoOff
+        label(home, "Open PC screen when VR starts", -w / 2 + 0.09f, y, 0.038f, align = -1f).z = 0.005f
+        home.add(Element(w / 2 - 0.15f, y, 0.145f, 0.078f, Shaders.SOLID).apply {
+            radius = 0.039f
+            color = (if (auto) swOn else swOff).copyOf()
+            colorTo = if (auto) swOn else swOff
             hitPad = 0.02f
             onClick = { prefs.pcAuto = !auto; host.settingsChanged(); buildHome() }
         })
-        val autoKnob = w / 2 - 0.15f + if (auto) 0.0325f else -0.0325f
-        home.add(Element(autoKnob, y, 0.07f, 0.07f, Shaders.SOLID).apply {
-            radius = 0.035f; z = 0.01f
-            xTarget = autoKnob; xNow = autoKnob
+        val autoKnob = w / 2 - 0.15f + if (auto) 0.030f else -0.030f
+        home.add(Element(autoKnob, y, 0.064f, 0.064f, Shaders.SOLID).apply {
+            radius = 0.032f; z = 0.01f; xTarget = autoKnob; xNow = autoKnob
         })
     }
 
@@ -553,7 +961,9 @@ class Scene(
     /** Makes a PC screen window (not yet added to [windows]). */
     private fun createPcWindow(): PcWindow? {
         if (pcHost.isEmpty()) return null
-        val win = PcWindow(pcHost, pcPort, host::onGl)
+        val win = PcWindow(pcHost, pcPort, host::onGl, interactive = prefs.pcInteractive)
+        win.opacity = prefs.defaultOpacityPct / 100f
+        win.curve = prefs.defaultCurvePct / 100f
         win.onChanged = {
             if (!closedPc(win)) {
                 // The state is written on the window itself (so a black window never leaves the reason hidden).
@@ -678,7 +1088,12 @@ class Scene(
             toast("Up to $MAX_WINDOWS windows can be open. Close one first")
             return
         }
-        val window = AppWindow(app, app.landscape, shell)
+        val profile = appProfiles[app.component]
+        val window = AppWindow(app, app.landscape, shell, profile?.dpi ?: prefs.defaultDpi).apply {
+            size = profile?.size ?: 1f
+            opacity = profile?.opacity ?: (prefs.defaultOpacityPct / 100f)
+            curve = profile?.curve ?: (prefs.defaultCurvePct / 100f)
+        }
         windows.add(window)
         buildWindow(window)
         arrange()
@@ -747,7 +1162,62 @@ class Scene(
         if (app != null) button(p, Glyph.ROTATE, -0.205f, y, 0.115f, glass = true) { if (app.flip(true)) buildWindow(app) }
         else button(p, Glyph.ROTATE, -0.205f, y, 0.115f, glass = true) { (win as PcWindow).reconnect() }
         button(p, Glyph.MINUS, 0.205f, y, 0.115f, glass = true) { resize(win, -0.12f) }
+        button(p, Glyph.MINUS, 0.205f, y, 0.115f, glass = true) { resize(win, -0.12f) }
         button(p, Glyph.PLUS, 0.34f, y, 0.115f, glass = true) { resize(win, 0.12f) }
+        button(p, Glyph.TUNE, 0.745f, y, 0.115f, selected = customizeWin === win, glass = customizeWin !== win) {
+            customizeWin = if (customizeWin === win) null else win
+            buildWindow(win)
+        }
+        if (customizeWin === win) {
+            val ty = y - 0.155f
+            val bw = if (app != null) 1.38f else 1.24f
+            p.add(Element(0f, ty, bw, 0.125f, Shaders.GLASS).apply { radius = 0.0625f; color = floatArrayOf(0f, 0f, 0f, 0.15f); z = 0.002f })
+            fun miniPill(cx: Float, pw: Float, caption: String, active: Boolean = false, action: () -> Unit) {
+                p.add(Element(cx, ty, pw, 0.082f, Shaders.SOLID).apply {
+                    radius = 0.041f; z = 0.005f
+                    color = floatArrayOf(1f, 1f, 1f, if (active) 0.34f else 0.16f)
+                    hitPad = 0.01f
+                    onClick = action
+                })
+                label(p, caption, cx, ty, 0.032f, 600, 14f).z = 0.008f
+            }
+            miniPill(-0.49f, 0.24f, "Op ${Math.round(win.opacity * 100)}%") {
+                val next = win.opacity - 0.15f
+                win.opacity = if (next < AppWindowProfile.MIN_OPACITY - 0.01f) 1f else next.coerceAtLeast(AppWindowProfile.MIN_OPACITY)
+                buildWindow(win)
+            }
+            miniPill(-0.22f, 0.24f, "Curve ${Math.round(win.curve * 100)}%") {
+                win.curve = when {
+                    win.curve < 0.15f -> 0.35f
+                    win.curve < 0.50f -> 0.70f
+                    win.curve < 0.90f -> 1.0f
+                    else -> 0f
+                }
+                buildWindow(win)
+            }
+            if (app != null) {
+                miniPill(0.06f, 0.24f, "DPI ${app.dpi}") {
+                    val steps = intArrayOf(180, 220, 270, 320, 380)
+                    val next = steps.firstOrNull { it > app.dpi } ?: steps.first()
+                    app.applyDpi(next)
+                    buildWindow(win)
+                }
+                miniPill(0.38f, 0.30f, "Save default") {
+                    appProfiles[app.app.component] = AppWindowProfile(app.app.component, app.size, app.dpi, app.opacity, app.curve).clamped()
+                    saveProfiles()
+                    toast("Saved window profile for ${app.app.label}")
+                }
+            } else if (win is PcWindow) {
+                miniPill(0.08f, 0.28f, if (win.rightClickMode) "Click: Right" else "Click: Left", win.rightClickMode) {
+                    win.rightClickMode = !win.rightClickMode
+                    buildWindow(win)
+                }
+                miniPill(0.38f, 0.26f, "Next mon") {
+                    win.switchMonitor(PcStreamProtocol.MONITOR_NEXT)
+                    toast("Switching monitor")
+                }
+            }
+        }
         // Bottom-right corner: grab and drag to change width and height independently.
         p.add(Element(w / 2 + 0.026f, -h / 2 - 0.027f, 0.1f, 0.1f, Shaders.IMAGE).apply {
             tex = text.glyph(Glyph.CORNER).id
@@ -1500,18 +1970,28 @@ class Scene(
         if (windows.isNotEmpty()) setHome(!homeVisible)
     }
 
-    /** Bluetooth keyboard keys go to the focused app (the PC screen doesn't take keys). */
+    /** Bluetooth keyboard keys go to the focused app window or interactive PC screen. */
     fun onKey(action: Int, code: Int, meta: Int): Boolean {
-        val win = focused as? AppWindow ?: return false
         if (homeVisible) return false
+        val pc = focused as? PcWindow
+        if (pc != null && pc.interactive && !pc.closed) {
+            return pc.sendKey(action == KeyEvent.ACTION_DOWN, code, meta)
+        }
+        val win = focused as? AppWindow ?: return false
         shell.call { it.key(win.displayId, action, code, meta) }
         return true
     }
 
-    /** Sends one key press (down and up) to the focused app window; false if no app window can take it. */
+    /** Sends one key press (down and up) to the focused app window or interactive PC screen. */
     private fun sendKeyToApp(code: Int, meta: Int): Boolean {
+        if (homeVisible) return false
+        val pc = focused as? PcWindow
+        if (pc != null && pc.interactive && !pc.closed) {
+            pc.sendKey(true, code, meta)
+            return pc.sendKey(false, code, meta)
+        }
         val win = focused as? AppWindow ?: return false
-        if (homeVisible || win.closed || win.displayId < 0) return false
+        if (win.closed || win.displayId < 0) return false
         return shell.call {
             it.key(win.displayId, KeyEvent.ACTION_DOWN, code, meta)
             it.key(win.displayId, KeyEvent.ACTION_UP, code, meta)
@@ -1623,12 +2103,13 @@ class Scene(
             val m = if (gazeTyping) Keyboard.LOOK_OUT else Keyboard.LOOK_IN
             val px = gazeTmp[0]
             val py = gazeTmp[1]
+            val extra = if (kb.layoutMode == KeyboardLayoutMode.PRO) Keyboard.PRO_ROW_EXTRA else 0f
             val halfH = Keyboard.H * 0.5f
             // The detached grab handle under the platter counts as part of the keyboard, so it can be reached
             // (and dragged) with the gaze too.
             val onGrab = py < -halfH && py >= Keyboard.GRAB_Y - Keyboard.GRAB_H * 0.5f - Keyboard.GRAB_HIT - m &&
                 abs(px - Keyboard.GRAB_X) <= Keyboard.GRAB_W * 0.5f + Keyboard.GRAB_HIT + m
-            on = (abs(px) <= Keyboard.W * 0.5f + m && abs(py) <= halfH + m) || onGrab
+            on = (abs(px) <= Keyboard.W * 0.5f + m && py >= -halfH - m && py <= halfH + extra + m) || onGrab
         }
         if (on != gazeTyping) {
             gazeTyping = on
@@ -1687,6 +2168,37 @@ class Scene(
     fun handGone() {
         handSeen = false
         closeness = 0f
+        twoHand.reset()
+    }
+
+    // Secondary hand callbacks for two-hand pinch resize & rotate.
+    fun hand2At(points: FloatArray, close: Float, depth: Float, palm: Float = 0f) {
+        points.copyInto(hand2Tips)
+        hand2Now[0] = (points[0] + points[2]) * 0.5f
+        hand2Now[1] = (points[1] + points[3]) * 0.5f
+        hand2Seen = true
+    }
+
+    fun hand2Gone() {
+        hand2Seen = false
+        hand2Pressed = false
+        twoHand.reset()
+    }
+
+    fun hand2Press() {
+        hand2Pressed = true
+        val win = focused
+        if (gestureParams.twoHandEnabled && handPressed && win != null && !win.closed && !homeVisible) {
+            twoHand.start(handNow[0], handNow[1], hand2Now[0], hand2Now[1], win.size, win.panel.targetYaw)
+        }
+    }
+
+    fun hand2Release() {
+        hand2Pressed = false
+        if (twoHand.active) {
+            twoHand.reset()
+            focused?.let { buildWindow(it); markLayout() }
+        }
     }
 
     fun handPress() {
@@ -1737,10 +2249,24 @@ class Scene(
         // Pressing outside the wrist menu closes it.
         if (wrist.visible && h?.panel !== wrist) wrist.visible = false
         val e = h?.element
-        if (h?.panel === kb.panel) kb.onDown(e)
+        if (h?.panel === kb.panel) {
+            if (e === kb.trackpadElement) kb.trackpadDown(h.x, h.y) else kb.onDown(e)
+        }
         if (e?.window != null) {
-            focus(e.window!!)
-            e.window!!.touchDown(h.x / e.w + 0.5f, 0.5f - h.y / e.h, handPressed)
+            inertia.stop()
+            val w = e.window!!
+            focus(w)
+            val u = h.x / e.w + 0.5f
+            val v = 0.5f - h.y / e.h
+            inertiaWin = w
+            inertiaU = u; inertiaV = v
+            inertia.begin(u, v)
+            dragSampleAt = SystemClock.uptimeMillis()
+            w.touchDown(u, v, handPressed)
+        }
+        if (gestureParams.twoHandEnabled && handPressed && hand2Pressed && focused != null && !homeVisible && !twoHand.active) {
+            val win = focused!!
+            twoHand.start(handNow[0], handNow[1], hand2Now[0], hand2Now[1], win.size, win.panel.targetYaw)
         }
         pressYaw = rayYaw()
         pressPitch = rayPitch()
@@ -1765,16 +2291,42 @@ class Scene(
         val p = pressed ?: return
         val e = p.element
         val win = e?.window
-        when {
-            p.panel === kb.panel -> if (e?.grab == true) {
-                // Move the keyboard with its grab bar: turning and tilting follow the pointer, reaching out pushes it away.
-                val reach = if (handPressed && depthAtPress > 0.05f) handDepth / depthAtPress else 1f
-                val factor = if (abs(reach - 1f) < 0.06f) 1f else (reach - if (reach > 1f) 0.06f else -0.06f).coerceIn(0.4f, 2.5f).pow(3f)
-                kb.panel.targetYaw = rayYaw() + grabYaw
-                kb.panel.targetPitch = (rayPitch() + grabPitch).coerceIn(-62f, -4f)
-                kb.panel.dist = (grabDistance * factor).coerceIn(0.6f, 1.7f)
+        if (twoHand.active && gestureParams.twoHandEnabled && handPressed && hand2Pressed) {
+            val target = focused
+            if (target != null && !target.closed) {
+                twoHand.update(handNow[0], handNow[1], hand2Now[0], hand2Now[1])?.let { out ->
+                    target.size = twoHand.targetSize(out.scaleFactor)
+                    target.panel.targetYaw = twoHand.targetYaw(out.deltaYawDeg)
+                    buildWindow(target)
+                    markLayout()
+                }
+                return
             }
-            win != null -> if (p.panel.intersect(eye, ray, tmp)) win.touchMove(tmp[0] / e.w + 0.5f, 0.5f - tmp[1] / e.h)
+        }
+        when {
+            p.panel === kb.panel -> when {
+                e != null && e === kb.trackpadElement -> {
+                    if (p.panel.intersect(eye, ray, tmp)) kb.trackpadMove(tmp[0] - e.x, tmp[1] - e.y)
+                }
+                e?.grab == true -> {
+                    val reach = if (handPressed && depthAtPress > 0.05f) handDepth / depthAtPress else 1f
+                    val factor = if (abs(reach - 1f) < 0.06f) 1f else (reach - if (reach > 1f) 0.06f else -0.06f).coerceIn(0.4f, 2.5f).pow(3f)
+                    val sens = gestureParams.handSensitivity
+                    kb.panel.targetYaw = rayYaw() + grabYaw * sens
+                    kb.panel.targetPitch = (rayPitch() + grabPitch).coerceIn(-62f, -4f)
+                    kb.panel.dist = (grabDistance * factor).coerceIn(0.6f, 1.7f)
+                }
+            }
+            win != null -> if (p.panel.intersectSurface(eye, ray, win.width, win.height, win.curve, tmp)) {
+                val u = tmp[0] / e.w + 0.5f
+                val v = 0.5f - tmp[1] / e.h
+                val now = SystemClock.uptimeMillis()
+                val dt = ((now - dragSampleAt).coerceAtLeast(4L)) / 1000f
+                dragSampleAt = now
+                inertiaU = u; inertiaV = v
+                if (gestureParams.inertiaEnabled && win is AppWindow) inertia.sample(u, v, dt)
+                win.touchMove(u, v)
+            }
             e?.corner == true -> {
                 val w = windows.firstOrNull { it.panel === p.panel } ?: return
                 if (!p.panel.intersect(eye, ray, tmp)) return
@@ -1821,7 +2373,15 @@ class Scene(
         val p = pressed
         pressed = null
         val e = p?.element ?: return
-        if (e.window != null) e.window!!.touchUp()
+        if (twoHand.active) {
+            twoHand.reset()
+            focused?.let { buildWindow(it); markLayout() }
+        }
+        if (p.panel === kb.panel && e === kb.trackpadElement) kb.trackpadUp()
+        else if (e.window != null) {
+            e.window!!.touchUp()
+            if (gestureParams.inertiaEnabled && e.window is AppWindow) inertia.release() else inertia.stop()
+        }
         else if (e.corner) windows.firstOrNull { it.panel === p.panel }?.let { w ->
             w.preview?.let { (pw, ph) -> w.preview = null; w.resizeTo(pw, ph) }
             buildWindow(w)
@@ -1840,6 +2400,7 @@ class Scene(
         list.clear()
         if (wrist.alpha > 0.01f) list.add(wrist)
         if (toast.alpha > 0.01f) list.add(toast)
+        if (hud.alpha > 0.01f) list.add(hud)
         if (status.alpha > 0.01f) list.add(status)
         if (tabs.alpha > 0.01f) list.add(tabs)
         // The keyboard floats in front of the home view and the windows (drawn on top, picked first).
@@ -1876,7 +2437,12 @@ class Scene(
         val order = panels()
         for (pi in 0 until order.size) {
             val panel = order[pi]
-            if (!panel.visible || panel.alpha < 0.4f || !panel.intersect(eye, ray, tmp)) continue
+            if (!panel.visible || panel.alpha < 0.4f) continue
+            val ownerWin = windows.firstOrNull { it.panel === panel }
+            val hitOk = if (ownerWin != null && ownerWin.curve > 0.005f)
+                panel.intersectSurface(eye, ray, ownerWin.width, ownerWin.height, ownerWin.curve, tmp)
+            else panel.intersect(eye, ray, tmp)
+            if (!hitOk) continue
             val x = tmp[0]; val y = tmp[1]; val t = tmp[2]
             var blocked = false
             for (i in panel.elements.indices.reversed()) {
@@ -1957,7 +2523,8 @@ class Scene(
             dwellSpent = false
         }
         if (dwellSpent) return
-        dwell += dt / if (e.window != null) 1.5f else 1.1f
+        val baseDur = gestureParams.dwellSeconds.coerceIn(0.5f, 2.5f)
+        dwell += dt / if (e.window != null) baseDur * 1.35f else baseDur
         if (dwell >= 1f) {
             dwell = 0f
             dwellSpent = true
@@ -2000,7 +2567,42 @@ class Scene(
         roomWasActive = room.active
         if (home.visible && room.active && (!wasHome || roomReady)) placeHomeUi(deg(atan2(headNow[8], headNow[10])), true)
         val grabbing = isDown && pressed?.element?.grab == true
-        wallAlpha += ((if (scanning) 1f else if (grabbing) 0.8f else 0f) - wallAlpha) * ease
+        val vizMode = RoomVisualizerMode.fromIndex(prefs.roomVisualizer)
+        val targetWallAlpha = when {
+            scanning -> 1f
+            vizMode == RoomVisualizerMode.OFF -> 0f
+            vizMode == RoomVisualizerMode.PLANES -> 0.85f
+            vizMode == RoomVisualizerMode.WIREFRAME -> 0.95f
+            grabbing -> 0.8f
+            else -> 0f
+        }
+        wallAlpha += (targetWallAlpha - wallAlpha) * ease
+        // Optional Perf & Thermal HUD pill pinned near upper-left edge of view.
+        hud.visible = prefs.perfHud && !scanning
+        if (hud.visible && now >= hudAt) {
+            hudAt = now + 500L
+            val yaw = headYaw()
+            hud.targetYaw = yaw + 22f
+            hud.targetPitch = 23f
+            if (hud.alpha < 0.05f) hud.settle()
+            val pc = pcWindow?.takeIf { !it.closed && it.streaming }
+            val pcLine = if (pc != null) "  ·  PC ${pc.statsFps}fps/${pc.statsDecodeMs}ms" else ""
+            val roomTag = if (room.worldLocked) "LOCKED" else if (locating) "FIND" else if (room.active) "AR" else "3DOF"
+            val hudText = "${host.perfStats()}  ·  ${thermal.batteryTemp.toInt()}°C ${thermal.level.name}  ·  $roomTag$pcLine"
+            hud.rebuild {
+                val t = text.text(hudText, 600, 44f)
+                val h = 0.028f * t.height / TextPainter.PX
+                val w = h * t.width / t.height
+                hud.add(Element(0f, 0f, w + 0.08f, 0.07f, Shaders.GLASS).apply { radius = 0.035f; color = floatArrayOf(0f, 0f, 0f, 0.35f); blocks = false })
+                label(hud, hudText, 0f, 0f, 0.028f, 600, 44f).z = 0.005f
+            }
+        }
+        // Step momentum inertia scrolling after pinch-drag release.
+        if (gestureParams.inertiaEnabled && inertia.step(dt, inertiaStep)) {
+            val iw = inertiaWin?.takeIf { !it.closed && it is AppWindow }
+            if (iw != null) iw.scroll(inertiaU, inertiaV, -inertiaStep[0] * 1.4f, inertiaStep[1] * 1.8f)
+            else inertia.stop()
+        }
         // Page swipes glide over on a light spring and settle instead of stopping dead.
         pageV += ((page - pageAnim) * PAGE_K - pageV * PAGE_C) * dt
         pageAnim += pageV * dt
@@ -2196,6 +2798,7 @@ class Scene(
     }
 
     private fun drawWalls(viewProj: FloatArray) {
+        val wire = RoomVisualizerMode.fromIndex(prefs.roomVisualizer) == RoomVisualizerMode.WIREFRAME
         wallProgram.use()
         glUniformMatrix4fv(wallProgram["uViewProj"], 1, false, viewProj, 0)
         glUniform1f(wallProgram["uAlpha"], wallAlpha)
@@ -2205,12 +2808,43 @@ class Scene(
         for (w in room.walls) {
             glUniformMatrix4fv(wallProgram["uModel"], 1, false, w.matrix, 0)
             glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, w.buffer)
+            val (r, g, b) = when (w.kind) {
+                RoomPlane.KIND_FLOOR -> Triple(0.30f, 0.88f, 0.58f)
+                RoomPlane.KIND_SURFACE -> Triple(1.0f, 0.74f, 0.28f)
+                RoomPlane.KIND_CEILING -> Triple(0.72f, 0.56f, 1.0f)
+                else -> Triple(0.55f, 0.80f, 1.0f)
+            }
+            glUniform1i(wallProgram["uWire"], 0)
+            glUniform4f(wallProgram["uColor"], r, g, b, if (wire) 0.22f else 0.75f)
             glDrawArrays(GL_TRIANGLE_FAN, 0, w.polygon.size / 2)
+            if (wire) {
+                glUniform1i(wallProgram["uWire"], 1)
+                glUniform4f(wallProgram["uColor"], r, g, b, 0.95f)
+                glLineWidth(2.5f)
+                glDrawArrays(GL_LINE_LOOP, 0, w.polygon.size / 2)
+            }
+        }
+        if (wire) {
+            val prog = pointProgram ?: return
+            val cloud = room.pointCloudBuffer() ?: return
+            prog.use()
+            glUniformMatrix4fv(prog["uViewProj"], 1, false, viewProj, 0)
+            glUniform1f(prog["uPointSize"], 5.5f)
+            glUniform4f(prog["uColor"], 0.65f, 0.92f, 1.0f, 0.75f)
+            glUniform1f(prog["uAlpha"], wallAlpha)
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+            glEnableVertexAttribArray(0)
+            glDisableVertexAttribArray(1)
+            glVertexAttribPointer(0, 3, GL_FLOAT, false, 0, cloud.first)
+            glDrawArrays(GL_POINTS, 0, cloud.second)
         }
     }
 
     private fun drawElement(panel: Panel, e: Element) {
-        val alpha = e.alpha * e.appear * e.fade * panel.alpha
+        val ownerWin = if (e.window != null) e.window else if (e.mode == Shaders.GLASS || e.mode == Shaders.SHADOW) windows.firstOrNull { it.panel === panel && it.width == e.w && it.height == e.h } else null
+        val winOpacity = if (ownerWin != null) ownerWin.opacity else 1f
+        val curve = if (ownerWin != null) ownerWin.curve else 0f
+        val alpha = e.alpha * e.appear * e.fade * panel.alpha * winOpacity
         if (alpha < 0.01f) return
         val program = if (e.window != null) quadExternal else quad
         if (program.id != curProgram) {
@@ -2225,6 +2859,8 @@ class Scene(
         glUniformMatrix4fv(program["uModel"], 1, false, model, 0)
         glUniform1i(program["uMode"], e.mode)
         glUniform2f(program["uSize"], e.w, e.h)
+        glUniform1f(program["uCurve"], curve)
+        glUniform1f(program["uCurveW"], e.w)
         glUniform1f(program["uParam"], if (e.mode == Shaders.KEYCAP) e.press else e.fx)
         glUniform1f(program["uPad"], if (e.mode == Shaders.SHADOW) 0.14f else 0.006f)
         glUniform1f(program["uRadius"], e.radius)
@@ -2247,11 +2883,12 @@ class Scene(
                 curTex1Ext = false
             }
         }
-        drawUnit()
+        if (curve > 0.005f) drawCurvedUnit() else drawUnit()
         if (e.front != 0) {
             place(panel.matrix, x, y, e.z + 0.004f + e.lift * e.hover, scale * (1f + 0.05f * e.hover))
             glUniformMatrix4fv(program["uModel"], 1, false, model, 0)
             glUniform1f(program["uHover"], 0f)
+            glUniform1f(program["uCurve"], 0f)
             if (curTex1Ext || curTex1 != e.front) {
                 Gl.bind(1, e.front)
                 curTex1 = e.front
@@ -2272,6 +2909,8 @@ class Scene(
         glUniformMatrix4fv(quad["uModel"], 1, false, model, 0)
         glUniform1f(quad["uPad"], 0.004f)
         glUniform1f(quad["uHover"], 0f)
+        glUniform1f(quad["uCurve"], 0f)
+        glUniform1f(quad["uCurveW"], 1f)
         glUniform1f(quad["uAlpha"], 1f)
         glUniform4f(quad["uColor"], 1f, 1f, 1f, 0.85f)
         val size = t * if (isDown) 0.009f else 0.013f
@@ -2334,7 +2973,16 @@ class Scene(
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
     }
 
+    private fun drawCurvedUnit() {
+        glBindBuffer(GL_ARRAY_BUFFER, curvedQuad)
+        glEnableVertexAttribArray(0)
+        glDisableVertexAttribArray(1)
+        glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, 0)
+        glDrawArrays(GL_TRIANGLES, 0, CURVE_COLS * 6)
+    }
+
     companion object {
+        const val CURVE_COLS = 16
         const val PER_PAGE = 13
         const val MAX_WINDOWS = 3
         /** A hidden PC window stops receiving after this long (ms). */

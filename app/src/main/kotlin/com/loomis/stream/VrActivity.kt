@@ -50,6 +50,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     /** Frames in the window that took longer than 20 ms (missed a 60 Hz slot). */
     private var statLate = 0
     private var statSince = 0L
+    @Volatile private var lastHudStats = "60 fps"
     // View-step stats (2 s window): how far the rendered view orientation turns per frame. Shows gyro noise as
     // a steady non-zero step while the phone lies still.
     private var viewPrev = false
@@ -111,7 +112,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // Fixed 60 Hz (lower frame rate rather than resolution: less heat), not lowered when hot. Only this window's preference; system settings are untouched.
         window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
         thermal = ThermalGuard(this, ::onHeat)
-        camera = CameraFeed(this, PinchDetector(pinchSink), { }, { m -> post { it.toast(m) } })
+        camera = CameraFeed(this, PinchDetector(pinchSink), { }, { m -> post { it.toast(m) } }, pinch2 = PinchDetector(pinch2Sink))
+        camera.setGestureParams(prefs.gestureParams())
         // Plain real-world camera draws its preview straight on the GPU; the camera texture is made on the GL thread.
         camera.previewHost = object : CameraFeed.PreviewHost {
             override val previewSupported: Boolean
@@ -283,16 +285,24 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         override fun onPinchUp() = post { it.handRelease() }
     }
 
+    private val pinch2Sink = object : PinchDetector.Sink {
+        override fun onPinchDown() = post { it.hand2Press() }
+        override fun onHand(tips: FloatArray, closeness: Float, depth: Float, palm: Float) = post { it.hand2At(tips, closeness, depth, palm) }
+        override fun onHandLost() = post { it.hand2Gone() }
+        override fun onPinchUp() = post { it.hand2Release() }
+    }
+
     // ---------------------------------------------------------------- Scene.Host (called from the GL thread)
 
     override fun openWindow(window: AppWindow) {
         val w = window.pixelW
         val h = window.pixelH
+        val dpi = window.dpi
         io.execute {
             if (window.closed) return@execute
             val error = try {
                 val service = shell.service ?: error("Shizuku is not connected")
-                window.displayId = service.createDisplay("Loomis: ${window.app.label}", w, h, AppWindow.DPI, window.surface)
+                window.displayId = service.createDisplay("Loomis: ${window.app.label}", w, h, dpi, window.surface)
                 service.launch(window.displayId, window.app.component)
             } catch (e: Exception) {
                 Log.e("Loomis", "window", e)
@@ -368,8 +378,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val surfaces = text.lineSequence().count { it.startsWith("W ") }
         val points = text.lineSequence().count { it.startsWith("P ") }
         io.execute {
-            runCatching { SpatialStore.writeMap(this, text) }
-                .onFailure { Log.w("Loomis", "could not save the room: $it") }
+            runCatching {
+                SpatialStore.writeMap(this, text)
+                SpatialStore.syncActiveSlot(this)
+            }.onFailure { Log.w("Loomis", "could not save the room: $it") }
             Log.i("Loomis", "saved room: $surfaces surfaces, $points points")
         }
     }
@@ -378,10 +390,29 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun saveLayout(text: String?) {
         io.execute {
-            runCatching { SpatialStore.writeLayout(this, text) }
-                .onFailure { Log.w("Loomis", "could not save the window layout: $it") }
+            runCatching {
+                SpatialStore.writeLayout(this, text)
+                SpatialStore.syncActiveSlot(this)
+            }.onFailure { Log.w("Loomis", "could not save the window layout: $it") }
         }
     }
+
+    override fun perfStats(): String = lastHudStats
+
+    override fun readClipboard(): String? = runCatching {
+        val cm = getSystemService(android.content.ClipboardManager::class.java)
+        cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+    }.getOrNull()
+
+    override fun gestureParamsChanged() {
+        camera.setGestureParams(prefs.gestureParams())
+    }
+
+    override fun listRooms(): RoomCatalog = SpatialStore.loadCatalog(this)
+
+    override fun switchRoom(id: String): String? = SpatialStore.switchRoom(this, id)
+
+    override fun createRoom(name: String): RoomProfile = SpatialStore.createRoom(this, name)
 
     override fun recenter() {
         if (!room.active) head.recenter()
@@ -527,7 +558,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         statWorst = max(statWorst, dt)
         if (dt > 0.020f) statLate++
         if (now - statSince > 2_000_000_000L) {
-            android.util.Log.i("Loomis", "frame: ${statFrames * 1_000_000_000L / (now - statSince)}/s worst=${(statWorst * 1000).toInt()}ms late=$statLate heat=$level")
+            val fps = statFrames * 1_000_000_000L / (now - statSince)
+            val worstMs = (statWorst * 1000).toInt()
+            lastHudStats = "${fps}fps  worst ${worstMs}ms  late $statLate"
+            android.util.Log.i("Loomis", "frame: $fps/s worst=${worstMs}ms late=$statLate heat=$level")
             if (viewN > 0) android.util.Log.i("Loomis", "view: step=" + fmt3(viewSum / viewN) + "/" + fmt3(viewMax) + "deg per frame")
             statFrames = 0
             statWorst = 0f
@@ -682,6 +716,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         lensProgram.use()
         Gl.bind(0, target.tex)
         glUniform1i(lensProgram["uTex"], 0)
+        glUniform1f(lensProgram["uChroma"], prefs.chroma * 0.0012f)
+        glUniform1i(lensProgram["uGrid"], if (prefs.lensGrid) 1 else 0)
         glBindBuffer(GL_ARRAY_BUFFER, lensMesh)
         glEnableVertexAttribArray(0)
         glEnableVertexAttribArray(1)
@@ -800,7 +836,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         lensMesh = Gl.buffer(data)
 
         // At the center, 1 = the screen's native resolution.
-        val quality = MAX_QUALITY
+        val quality = (prefs.renderScale / 100f).coerceIn(0.8f, 1.6f)
         val density = prefs.lensMm / 1000f * metrics.xdpi / 0.0254f * quality
         val ew = max(64, ((lens.outer + lens.inner) * density).toInt())
         val eh = max(64, (lens.vertical * 2 * density).toInt())

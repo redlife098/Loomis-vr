@@ -15,7 +15,11 @@ import kotlin.math.ceil
 
 class Tex(val id: Int, val width: Int, val height: Int)
 
-enum class Glyph { APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER, CINEMA, ARRANGE, RECENTER, IMMERSE, SCREEN, KEYBOARD, SHIFT, DELETE, MIC, EMOJI }
+enum class Glyph {
+    APPS, ENVIRONMENT, SETTINGS, EXIT, CLOSE, BACK, ROTATE, MINUS, PLUS, NEAR, FAR, CORNER,
+    CINEMA, ARRANGE, RECENTER, IMMERSE, SCREEN, KEYBOARD, SHIFT, DELETE, MIC, EMOJI,
+    TUNE, MOUSE, TRACKPAD, SNIPPET, GRID, CUBE,
+}
 
 /** Renders text and icons into textures; the same text is never rendered twice. */
 class TextPainter(context: Context) {
@@ -161,6 +165,39 @@ class TextPainter(context: Context) {
                 c.drawCircle(36f, 39f, 5f, cut)
                 c.drawCircle(60f, 39f, 5f, cut)
                 c.drawArc(android.graphics.RectF(29f, 42f, 67f, 68f), 0f, 180f, true, cut)
+            }
+            Glyph.TUNE -> {
+                for ((y, x) in listOf(28f to 36f, 48f to 62f, 68f to 42f)) {
+                    c.drawLine(16f, y, 80f, y, line)
+                    c.drawCircle(x, y, 9f, fill)
+                }
+            }
+            Glyph.MOUSE -> {
+                c.drawRoundRect(26f, 14f, 70f, 82f, 22f, 22f, line)
+                c.drawLine(48f, 28f, 48f, 44f, line)
+                c.drawLine(26f, 42f, 70f, 42f, line)
+            }
+            Glyph.TRACKPAD -> {
+                c.drawRoundRect(12f, 20f, 84f, 76f, 10f, 10f, line)
+                c.drawLine(12f, 60f, 84f, 60f, line)
+                c.drawLine(48f, 60f, 48f, 76f, line)
+            }
+            Glyph.SNIPPET -> {
+                c.drawRoundRect(18f, 16f, 78f, 80f, 10f, 10f, line)
+                c.drawLine(32f, 36f, 64f, 36f, line)
+                c.drawLine(32f, 50f, 64f, 50f, line)
+                c.drawLine(32f, 64f, 52f, 64f, line)
+            }
+            Glyph.GRID -> {
+                c.drawRoundRect(16f, 16f, 80f, 80f, 8f, 8f, line)
+                c.drawLine(48f, 16f, 48f, 80f, line)
+                c.drawLine(16f, 48f, 80f, 48f, line)
+            }
+            Glyph.CUBE -> {
+                c.drawPath(Path().apply { moveTo(48f, 14f); lineTo(80f, 32f); lineTo(80f, 64f); lineTo(48f, 82f); lineTo(16f, 64f); lineTo(16f, 32f); close() }, line)
+                c.drawLine(48f, 48f, 48f, 82f, line)
+                c.drawLine(48f, 48f, 80f, 32f, line)
+                c.drawLine(48f, 48f, 16f, 32f, line)
             }
         }
         upload(bitmap)

@@ -27,6 +27,7 @@ class PcStream(
     private val port: Int,
     private val surface: Surface,
     private val listener: Listener,
+    private val interactive: Boolean = true,
 ) {
     /** Address "usb": the connection runs through the phone's localhost and `adb reverse` on the PC. */
     private val usb = PcStreamProtocol.isUsb(host)
@@ -36,6 +37,8 @@ class PcStream(
         fun onState(state: State, detail: String)
         /** Worker thread. Logical stream size in pixels, once known. */
         fun onVideoSize(width: Int, height: Int)
+        /** Worker thread. Periodic stream stats (every ~2s). */
+        fun onStats(fps: Int, dropped: Int, decodeAvgMs: Int, decodeMaxMs: Int) {}
     }
 
     enum class State { CONNECTING, STREAMING, FAILED }
@@ -43,6 +46,8 @@ class PcStream(
     @Volatile private var stopped = false
     @Volatile private var socket: Socket? = null
     @Volatile private var codec: MediaCodec? = null
+    private val outQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>(128)
+    @Volatile private var writerThread: Thread? = null
     private val thread = Thread(::run, "pc-stream").apply { isDaemon = true }
     private val info = MediaCodec.BufferInfo()
     private var sps: ByteArray? = null
@@ -60,9 +65,22 @@ class PcStream(
         thread.start()
     }
 
+    /** Any thread. Queues a VSC2 control frame to send to the PC without blocking the GL thread. */
+    fun sendControl(frame: ByteArray) {
+        if (!interactive || stopped) return
+        if (frame.isEmpty()) return
+        if (!outQueue.offer(frame)) {
+            // Drop oldest move/scroll frame under heavy load so clicks/keys stay responsive.
+            outQueue.poll()
+            outQueue.offer(frame)
+        }
+    }
+
     /** Any thread. Closes the socket and stops decoding; the worker then exits. */
     fun stop() {
         stopped = true
+        outQueue.clear()
+        runCatching { writerThread?.interrupt() }
         runCatching { socket?.close() }
         runCatching { codec?.stop() }
         // Wakes the worker from the pause between connection attempts so it exits right away.
@@ -100,7 +118,10 @@ class PcStream(
                     }
                     val s = connect(attempts, retryUnreachable = reconnecting)
                     if (stopped) return
-                    s.getOutputStream().apply { write(PcStreamProtocol.HELLO); flush() }
+                    val hello = if (interactive) PcStreamProtocol.HELLO_V2 else PcStreamProtocol.HELLO
+                    s.getOutputStream().apply { write(hello); flush() }
+                    outQueue.clear()
+                    val wt = if (interactive) startWriter(s) else null
                     // The PC sends a picture 60 times a second for as long as it shares, so silence means the
                     // link (or the PC) went away. Without a read timeout the window would sit on a frozen
                     // picture forever. Starting up may take a little longer (the PC tries capture methods and
@@ -125,6 +146,8 @@ class PcStream(
                         }
                         splitter.feed(buf, 0, n)
                     }
+                    runCatching { wt?.interrupt() }
+                    writerThread = null
                     if (!stopped && failure == null) {
                         splitter.flush()
                         // With adb reverse the socket can connect and close at once when nothing is listening on the PC.
@@ -135,6 +158,9 @@ class PcStream(
                     Log.w("Loomis", "pc stream", e)
                     failure = friendly(e)
                 } finally {
+                    runCatching { writerThread?.interrupt() }
+                    writerThread = null
+                    outQueue.clear()
                     runCatching { socket?.close() }
                     socket = null
                 }
@@ -232,14 +258,47 @@ class PcStream(
         else -> "Can't play the PC stream (${e.javaClass.simpleName})"
     }
 
+    /** Starts a lightweight daemon thread that flushes queued VSC2 control frames onto [s]. */
+    private fun startWriter(s: Socket): Thread {
+        val t = Thread({
+            try {
+                val out = s.getOutputStream()
+                while (!stopped && socket === s && !s.isClosed) {
+                    val msg = outQueue.take()
+                    out.write(msg)
+                    // Drain any immediately queued frames before flushing to minimize packet overhead.
+                    var extra = outQueue.poll()
+                    while (extra != null) {
+                        out.write(extra)
+                        extra = outQueue.poll()
+                    }
+                    out.flush()
+                }
+            } catch (_: InterruptedException) {
+            } catch (_: Exception) {
+            }
+        }, "pc-stream-ctrl").apply { isDaemon = true; start() }
+        writerThread = t
+        return t
+    }
+
     /** One complete picture (plus its SPS/PPS/SEI) arrived from the socket. */
     private fun onAccessUnit(au: ByteArray) {
         if (stopped) return
+        // Detect mid-stream SPS/PPS changes (monitor switch or live quality change) and reopen the decoder cleanly.
+        val newSps = PcStreamProtocol.findNal(au, 7)?.let { it.bytes.copyOfRange(it.offset, it.offset + it.length) }
+        val newPps = PcStreamProtocol.findNal(au, 8)?.let { it.bytes.copyOfRange(it.offset, it.offset + it.length) }
+        if (codec != null && newSps != null && sps != null && !newSps.contentEquals(sps)) {
+            Log.i("Loomis", "pc stream: SPS changed mid-stream, reconfiguring decoder")
+            releaseDecoder()
+            sps = newSps
+            pps = newPps
+        }
         var c = codec
         if (c == null) {
             // The stream starts with SPS and PPS; the decoder can only be opened once they are here.
-            if (sps == null) PcStreamProtocol.findNal(au, 7)?.let { sps = it.bytes.copyOfRange(it.offset, it.offset + it.length) }
-            if (pps == null) PcStreamProtocol.findNal(au, 8)?.let { pps = it.bytes.copyOfRange(it.offset, it.offset + it.length) }
+            if (sps == null && newSps != null) sps = newSps
+            if (pps == null && newPps != null) pps = newPps
             val s = sps ?: return
             val p = pps ?: return
             val size = PcStreamProtocol.spsSize(s) ?: run {
@@ -366,8 +425,12 @@ class PcStream(
         if (latency > latencyMaxUs) latencyMaxUs = latency
         val elapsed = now - statSince
         if (elapsed >= STAT_PERIOD_NS) {
-            Log.i("Loomis", "pc stream: ${frames * 1_000_000_000L / elapsed} fps, dropped $dropped, " +
-                "decode ${latencySumUs / frames / 1000} ms avg, ${latencyMaxUs / 1000} ms max")
+            val fps = (frames * 1_000_000_000L / elapsed).toInt()
+            val avgMs = (latencySumUs / frames / 1000).toInt()
+            val maxMs = (latencyMaxUs / 1000).toInt()
+            val dropCount = dropped
+            Log.i("Loomis", "pc stream: $fps fps, dropped $dropCount, decode $avgMs ms avg, $maxMs ms max")
+            listener.onStats(fps, dropCount, avgMs, maxMs)
             frames = 0
             dropped = 0
             latencySumUs = 0

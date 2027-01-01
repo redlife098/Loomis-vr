@@ -163,13 +163,14 @@ class Panel(var yaw: Float = 0f, var pitch: Float = 0f, var dist: Float, var fre
     }
 
     /** Where the ray hits the panel plane (x, y within the panel and distance along the ray); false if behind. */
-    fun intersect(origin: FloatArray, dir: FloatArray, out: FloatArray): Boolean {
-        // The matrix is Translate(pivot) * R * S(k): its translation column (m12..m14) is the panel centre after
-        // the animation's local slide (pop-in or zoom), and its 3x3 block is k * R with k the real drawn scale:
-        // [scale] plus whatever the animation adds on top (pop-in shrink, app-window zoom spring). The inverse
-        // of k * R is transpose / k^2 and the pivot is m12..m14, so both are read back from the matrix itself.
-        // Using [scale] and [pos] made the hit area miss the picture while a window was still zooming in or a
-        // panel was popping in (the error was up to 60 % of the panel size at the start of the window zoom).
+    fun intersect(origin: FloatArray, dir: FloatArray, out: FloatArray): Boolean =
+        intersectSurface(origin, dir, 0f, 0f, 0f, out)
+
+    /**
+     * Same as [intersect], but supports cylindrically curved windows ([curve] in 0..1, matching [WindowCurveMath]).
+     * Falls back seamlessly to the flat plane when [curve] <= 0.005f.
+     */
+    fun intersectSurface(origin: FloatArray, dir: FloatArray, width: Float, height: Float, curve: Float, out: FloatArray): Boolean {
         val k = sqrt(matrix[0] * matrix[0] + matrix[1] * matrix[1] + matrix[2] * matrix[2])
         if (k < 0.0001f) return false
         val s = k * k
@@ -177,12 +178,20 @@ class Panel(var yaw: Float = 0f, var pitch: Float = 0f, var dist: Float, var fre
         val y = origin[1] - matrix[13]
         val z = origin[2] - matrix[14]
         fun local(c: Int, a: Float, b: Float, d: Float) = (matrix[c] * a + matrix[c + 1] * b + matrix[c + 2] * d) / s
+        val ox = local(0, x, y, z)
+        val oy = local(4, x, y, z)
+        val oz = local(8, x, y, z)
+        val dx = local(0, dir[0], dir[1], dir[2])
+        val dy = local(4, dir[0], dir[1], dir[2])
         val dz = local(8, dir[0], dir[1], dir[2])
+        if (curve > 0.005f && width > 0.001f) {
+            return WindowCurveMath.intersect(ox, oy, oz, dx, dy, dz, width, height, curve, out)
+        }
         if (dz * k > -0.05f) return false
-        val t = -local(8, x, y, z) / dz
+        val t = -oz / dz
         if (t <= 0f) return false
-        out[0] = local(0, x, y, z) + local(0, dir[0], dir[1], dir[2]) * t
-        out[1] = local(4, x, y, z) + local(4, dir[0], dir[1], dir[2]) * t
+        out[0] = ox + dx * t
+        out[1] = oy + dy * t
         out[2] = t
         return true
     }

@@ -24,6 +24,8 @@ namespace LoomisStream
         private sealed class ModeConfig
         {
             public int FpsIndex, ResIndex, QualityIndex;
+            public int MonitorIndex;
+            public bool AllowControl = true;
             // "auto" (the encoder the start-up test found best) or an encoder key chosen in Advanced Settings.
             public string EncoderKey = "auto";
             public ModeConfig(int fps, int res, int quality) { FpsIndex = fps; ResIndex = res; QualityIndex = quality; }
@@ -95,7 +97,8 @@ namespace LoomisStream
         private DispatcherTimer _statsTimer;
         private readonly Stopwatch _liveWatch = new Stopwatch();
         private PillButton _startBtn;
-        private OptionBar _fpsBar, _resBar, _qualityBar;
+        private OptionBar _fpsBar, _resBar, _qualityBar, _monBar, _ctrlBar;
+        private int _monitorCount = 1;
         private Border _advRow;          // "Encoder  <choice> >" row that opens Advanced Settings
         private TextBlock _advValueText;
         private bool _advRowEnabled = true;
@@ -600,12 +603,20 @@ namespace LoomisStream
                 CornerRadius = new CornerRadius(12), Margin = new Thickness(22, 12, 22, 0), Padding = new Thickness(14, 2, 14, 2)
             };
             var cfg = _configs[(int)_mode];
+            _monitorCount = Math.Max(1, Math.Min(4, RemoteInput.GetMonitors().Count));
+            var monLabels = new string[_monitorCount];
+            var monWidths = new double[_monitorCount];
+            for (int i = 0; i < _monitorCount; i++) { monLabels[i] = "M" + (i + 1); monWidths[i] = 44; }
             _fpsBar = new OptionBar(FpsLabels, cfg.FpsIndex, 30, 13, new double[] { 58, 58, 58 });
             _resBar = new OptionBar(ResLabels, cfg.ResIndex, 30, 13, new double[] { 62, 54 });
             _qualityBar = new OptionBar(QualityLabels, cfg.QualityIndex, 30, 13, new double[] { 52, 82, 52 });
+            _monBar = new OptionBar(monLabels, Math.Min(cfg.MonitorIndex, _monitorCount - 1), 30, 13, monWidths);
+            _ctrlBar = new OptionBar(new[] { "On", "View only" }, cfg.AllowControl ? 0 : 1, 30, 13, new double[] { 46, 80 });
             _fpsBar.SelectionChanged += idx => OnSettingChanged(() => _configs[(int)_mode].FpsIndex = idx);
             _resBar.SelectionChanged += idx => OnSettingChanged(() => _configs[(int)_mode].ResIndex = idx);
             _qualityBar.SelectionChanged += idx => OnSettingChanged(() => _configs[(int)_mode].QualityIndex = idx);
+            _monBar.SelectionChanged += idx => OnSettingChanged(() => _configs[(int)_mode].MonitorIndex = idx);
+            _ctrlBar.SelectionChanged += idx => OnSettingChanged(() => _configs[(int)_mode].AllowControl = (idx == 0));
 
             var stack = new StackPanel();
             stack.Children.Add(SettingsRow("Frame Rate", _fpsBar));
@@ -613,6 +624,13 @@ namespace LoomisStream
             stack.Children.Add(SettingsRow("Resolution", _resBar));
             stack.Children.Add(SettingsSeparator());
             stack.Children.Add(SettingsRow("Bitrate", _qualityBar));
+            if (_monitorCount > 1)
+            {
+                stack.Children.Add(SettingsSeparator());
+                stack.Children.Add(SettingsRow("Monitor", _monBar));
+            }
+            stack.Children.Add(SettingsSeparator());
+            stack.Children.Add(SettingsRow("VR Control", _ctrlBar));
             stack.Children.Add(SettingsSeparator());
             stack.Children.Add(BuildAdvancedRow());
             card.Child = stack;
@@ -1410,6 +1428,8 @@ namespace LoomisStream
                 _fpsBar.SetSelected(cfg.FpsIndex, true);
                 _resBar.SetSelected(cfg.ResIndex, true);
                 _qualityBar.SetSelected(cfg.QualityIndex, true);
+                if (_monBar != null) _monBar.SetSelected(Math.Min(cfg.MonitorIndex, _monitorCount - 1), true);
+                if (_ctrlBar != null) _ctrlBar.SetSelected(cfg.AllowControl ? 0 : 1, true);
             }
             finally { _suppressBars = false; }
         }
@@ -1438,6 +1458,8 @@ namespace LoomisStream
             _fpsBar.SetEnabled(en);
             _resBar.SetEnabled(en);
             _qualityBar.SetEnabled(en);
+            if (_monBar != null) _monBar.SetEnabled(en);
+            if (_ctrlBar != null) _ctrlBar.SetEnabled(en);
             if (_advRow != null && _advRowEnabled != en)
             {
                 _advRowEnabled = en;
@@ -1469,6 +1491,8 @@ namespace LoomisStream
                 Bufsize = rates[2],
                 Intra = 1,
                 Encoder = enc,
+                MonitorIndex = Math.Max(0, Math.Min(cfg.MonitorIndex, _monitorCount - 1)),
+                AllowControl = cfg.AllowControl,
                 FfmpegPath = System.IO.Path.Combine(_binDir, "ffmpeg.exe"),
                 AdbPath = System.IO.Path.Combine(_binDir, "adb.exe"),
                 BinDir = _binDir

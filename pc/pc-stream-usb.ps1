@@ -34,10 +34,16 @@ param(
     [string]$AvgBitrate = "10M",
     [string]$Bufsize = "4M",
     [int]$Intra = 1,
-    [string]$Encoder = "auto"
+    [string]$Encoder = "auto",
+    [int]$Monitor = 0
 )
 
 $ErrorActionPreference = "Stop"
+
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+$screens = [System.Windows.Forms.Screen]::AllScreens | Sort-Object { -([int]$_.Primary) }, { $_.Bounds.X }, { $_.Bounds.Y }
+$monIndex = [Math]::Max(0, [Math]::Min($Monitor, $screens.Count - 1))
+$monBounds = $screens[$monIndex].Bounds
 
 $scaleChain = "scale=w='min(iw,$Width)':h='min(ih,$Height)':force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2"
 
@@ -52,7 +58,10 @@ function Get-FfmpegArgs {
     $common = @(
         "-hide_banner", "-loglevel", "warning", "-nostdin",
         "-fflags", "nobuffer", "-flags", "low_delay",
-        "-f", "gdigrab", "-framerate", "$Fps", "-draw_mouse", "1", "-i", "desktop"
+        "-f", "gdigrab", "-framerate", "$Fps", "-draw_mouse", "1",
+        "-offset_x", "$($monBounds.X)", "-offset_y", "$($monBounds.Y)",
+        "-video_size", "$($monBounds.Width)x$($monBounds.Height)",
+        "-i", "desktop"
     )
     $rate = @("-b:v", $AvgBitrate, "-maxrate", $Bitrate, "-bufsize", $Bufsize)
     if ($enc -eq "qsv") {

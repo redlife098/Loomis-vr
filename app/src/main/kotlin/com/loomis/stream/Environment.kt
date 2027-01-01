@@ -74,7 +74,26 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     /** Cinema: the surroundings dim (0..1). */
     var dim = 0f
     private var dimNow = 0f
-    private val shade get() = fade * (1f - 0.8f * dimNow)
+    /** User-tunable environment brightness multiplier (0.25..1.4) and yaw rotation offset (radians). */
+    var brightness = 1f
+    var yawOffsetRad = 0f
+    /** Optional Android context + SAF URI for user-picked custom 360° photo or video environments. */
+    private var customContext: android.content.Context? = null
+    @Volatile private var customUri: String = ""
+    @Volatile private var customIsVideo: Boolean = false
+    private val shade get() = fade * (1f - 0.8f * dimNow) * brightness.coerceIn(0.25f, 1.4f)
+
+    fun setCustomMedia(context: android.content.Context, uri: String, isVideo: Boolean) {
+        customContext = context.applicationContext
+        val changed = uri != customUri || isVideo != customIsVideo
+        customUri = uri
+        customIsVideo = isVideo
+        if (changed) {
+            if (panoKind == CUSTOM_PHOTO) panoKind = -1
+            if (videoKind == CUSTOM_VIDEO) releaseVideo()
+            if (shown == CUSTOM_PHOTO || shown == CUSTOM_VIDEO) shown = -1
+        }
+    }
 
     /** null if the driver doesn't support it: continue without the room view. */
     private val roomPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.ROOM_F) }
@@ -117,7 +136,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     val texture
         get() = when {
             shown == CAMERA -> roomPano?.tex ?: camTarget?.tex ?: cameraTex
-            shown >= VIDEO_BASE -> videoPano?.tex ?: 0
+            shown == CUSTOM_VIDEO || shown >= VIDEO_BASE -> videoPano?.tex ?: 0
             else -> pano?.tex ?: 0
         }
 
@@ -126,6 +145,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
     }
 
     fun thumbnail(kind: Int): Int {
+        if (kind == CUSTOM_PHOTO || kind == CUSTOM_VIDEO) return customThumbnail()
         // Every environment with a card ships a small upright preview next to its full panorama.
         val preview = when {
             kind >= VIDEO_BASE -> VIDEO_FILES.getOrNull(kind - VIDEO_BASE)?.let { "env/video/${it}_thumb.jpg" }
@@ -137,13 +157,38 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         return Gl.texture(bmp).also { bmp.recycle() }
     }
 
+    private fun customThumbnail(): Int {
+        val ctx = customContext ?: return 0
+        if (customUri.isEmpty()) return 0
+        val uri = runCatching { android.net.Uri.parse(customUri) }.getOrNull() ?: return 0
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+        val bmp = if (customIsVideo) {
+            runCatching {
+                val r = android.media.MediaMetadataRetriever()
+                try {
+                    r.setDataSource(ctx, uri)
+                    r.getFrameAtTime(0L, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } finally {
+                    runCatching { r.release() }
+                }
+            }.getOrNull()
+        } else {
+            runCatching {
+                val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
+            }.getOrNull()
+        } ?: return 0
+        val scaled = Bitmap.createScaledBitmap(bmp, 384, 240, true).also { if (it !== bmp) bmp.recycle() }
+        return Gl.texture(scaled).also { scaled.recycle() }
+    }
+
     /** Once per frame: fades to the chosen environment and advances the cinema dim. */
     fun update(dt: Float) {
         if (shown != wanted) {
             fade = (fade - dt * 3f).coerceAtLeast(0f)
             if (fade > 0f) {
                 // A video keeps playing while it fades out; the next environment starts once it is gone.
-                if (shown >= VIDEO_BASE && videoKind == shown) blitVideo()
+                if (isVideoKind(shown) && videoKind == shown) blitVideo()
                 return
             }
             if (wanted == CAMERA) {
@@ -158,18 +203,58 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
             }
         } else {
             fade = (fade + dt * 1.2f).coerceAtMost(1f)
-            if (shown >= VIDEO_BASE && videoKind == shown) blitVideo()
+            if (isVideoKind(shown) && videoKind == shown) blitVideo()
         }
         dimNow += (dim - dimNow) * (1f - kotlin.math.exp(-dt * 3f))
     }
 
     /** Puts the chosen environment into its texture; true once it is ready to show. */
     private fun generate(kind: Int): Boolean {
+        if (kind == CUSTOM_VIDEO) return prepareVideo(kind)
+        if (kind == CUSTOM_PHOTO) {
+            if (panoKind == kind) return true
+            loadCustomPhoto()
+            return true
+        }
         if (kind >= VIDEO_BASE) return prepareVideo(kind)
         if (panoKind == kind) return true
         val photo = PHOTO_FILES.getOrNull(kind - PHOTO_BASE) ?: return false
         loadPhoto(kind, photo)
         return true
+    }
+
+    private fun loadCustomPhoto() {
+        panoKind = -1
+        val target = pano ?: Target(PANO_W, PANO_H, mipmaps = true, repeat = true).also { pano = it }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+        val ctx = customContext
+        val uri = customUri.takeIf { it.isNotEmpty() }?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
+        val bmp = if (ctx != null && uri != null) {
+            runCatching { ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } }
+                .onFailure { Log.e("Loomis", "custom env photo", it) }.getOrNull()
+        } else null
+        if (bmp == null) {
+            target.bind()
+            glDisable(GL_SCISSOR_TEST)
+            glDisable(GL_BLEND)
+            glClearColor(0f, 0f, 0f, 1f)
+            glClear(GL_COLOR_BUFFER_BIT)
+            glBindFramebuffer(GL_FRAMEBUFFER, 0)
+            glEnable(GL_BLEND)
+        } else {
+            // Flip vertically to match OpenGL's bottom-up equirectangular convention (bundled assets are pre-flipped).
+            val m = android.graphics.Matrix().apply { postScale(1f, -1f) }
+            val flipped = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, false)
+            if (flipped !== bmp) bmp.recycle()
+            val full = if (flipped.width == PANO_W && flipped.height == PANO_H) flipped
+            else Bitmap.createScaledBitmap(flipped, PANO_W, PANO_H, true).also { if (it !== flipped) flipped.recycle() }
+            Gl.bind(0, target.tex)
+            GLUtils.texSubImage2D(GL_TEXTURE_2D, 0, 0, 0, full)
+            full.recycle()
+        }
+        Gl.bind(0, target.tex)
+        glGenerateMipmap(GL_TEXTURE_2D)
+        panoKind = CUSTOM_PHOTO
     }
 
     /**
@@ -236,10 +321,61 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
             old.videoKind = -1
         }
         lastOwner = this
-        val name = VIDEO_FILES.getOrNull(kind - VIDEO_BASE)
         val painter = videoPainter
+        if (painter == null) {
+            videoFailed = true
+            return
+        }
+        if (kind == CUSTOM_VIDEO) {
+            val ctx = customContext
+            val uri = customUri.takeIf { it.isNotEmpty() }?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() }
+            if (ctx == null || uri == null) {
+                videoFailed = true
+                return
+            }
+            try {
+                val tex = Gl.externalTexture()
+                videoTexture = tex
+                val st = SurfaceTexture(tex)
+                videoFrame.set(false)
+                st.setOnFrameAvailableListener { videoFrame.set(true) }
+                videoSurfaceTexture = st
+                val surface = Surface(st)
+                videoSurface = surface
+                val mp = MediaPlayer()
+                videoPlayer = mp
+                mp.setDataSource(ctx, uri)
+                mp.setSurface(surface)
+                mp.isLooping = true
+                mp.setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build())
+                mp.setOnPreparedListener { player ->
+                    if (videoPlayer !== player) return@setOnPreparedListener
+                    videoPrepared = true
+                    if (videoPaused) return@setOnPreparedListener
+                    runCatching { player.start() }.onFailure {
+                        Log.e("Loomis", "custom env video start", it)
+                        videoFailed = true
+                    }
+                }
+                mp.setOnErrorListener { player, what, extra ->
+                    Log.e("Loomis", "custom env video error $what/$extra")
+                    if (videoPlayer === player) videoFailed = true
+                    true
+                }
+                mp.prepareAsync()
+            } catch (e: Exception) {
+                Log.e("Loomis", "custom env video", e)
+                videoFailed = true
+                freeVideo(deleteTexture = true)
+            }
+            return
+        }
+        val name = VIDEO_FILES.getOrNull(kind - VIDEO_BASE)
         val a = assets
-        if (name == null || painter == null || a == null) {
+        if (name == null || a == null) {
             Log.e("Loomis", "env video $kind is not available")
             videoFailed = true
             return
@@ -324,7 +460,7 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
 
     /** Stops the player when leaving the video environment [kind]. */
     private fun stopVideo(kind: Int) {
-        if (kind >= VIDEO_BASE && videoKind == kind) releaseVideo()
+        if (isVideoKind(kind) && videoKind == kind) releaseVideo()
     }
 
     /** VR went to the background: freeze the video so its picture and sound don't keep running unseen. */
@@ -719,6 +855,8 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         glUniformMatrix4fv(sky["uHead"], 1, false, head, 0)
         glUniform4fv(sky["uTan"], 1, tan, 0)
         glUniform1f(sky["uFade"], shade)
+        glUniform1f(sky["uBrightness"], 1f)
+        glUniform1f(sky["uYawOffset"], yawOffsetRad)
         glUniform1i(sky["uCamera"], if (isCamera) 1 else if (realWorld) 2 else 0)
         glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
         // Timewarp matrix (worked out once per frame in cameraWarp): the newest frame at its capture pose.
@@ -765,10 +903,15 @@ class Environment(private val drawQuad: () -> Unit, private val assets: AssetMan
         val VIDEO_NAMES = arrayOf("Lupin field")
         /** Highest environment kind; stored in the preferences. */
         val MAX_KIND = VIDEO_BASE + VIDEO_FILES.size - 1
+        /** User-picked 360° photo / video slots (loaded from SAF URI, never requires storage permission). */
+        const val CUSTOM_PHOTO = 90
+        const val CUSTOM_VIDEO = 91
         /** Opened on a fresh install and whenever the saved kind no longer exists. */
         val DEFAULT = VIDEO_BASE
-        /** True for a kind that has a panorama or a video behind it. */
-        fun isValid(kind: Int): Boolean = kind == CAMERA || kind in PHOTO_BASE..MAX_KIND
+        /** True for a video environment kind (bundled or custom). */
+        fun isVideoKind(kind: Int): Boolean = kind == CUSTOM_VIDEO || kind in VIDEO_BASE..MAX_KIND
+        /** True for a kind that has a panorama, video, or custom slot behind it. */
+        fun isValid(kind: Int): Boolean = kind == CAMERA || kind in PHOTO_BASE..MAX_KIND || kind == CUSTOM_PHOTO || kind == CUSTOM_VIDEO
         /** Poco F5 main camera: 6.49 x 4.87 mm sensor, 4.68 mm focal length. */
         const val CAM_TAN_X = 0.694f
         const val CAM_TAN_Y = 0.521f
